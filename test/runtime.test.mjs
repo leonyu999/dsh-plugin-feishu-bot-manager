@@ -15,6 +15,11 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 // 在导入运行时之前指定测试专用状态文件，避免污染插件目录。
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-bot-test-'))
 process.env.FEISHU_BOT_STATE_FILE = path.join(tmpDir, 'runtime-state.json')
+// 私有 lark-cli HOME 同样在导入前固定到测试临时目录：
+// 测试里 apply 触发的异步启动/清理可能晚于用例结束执行，若此时环境变量已被删除，
+// 默认路径会指向真实的 ~/.dsh/feishu-bot-lark，把线上 Bot 的配置删掉。
+const testLarkHome = fs.mkdtempSync('/tmp/fbm-lark-test-')
+process.env.FEISHU_BOT_LARK_HOME = testLarkHome
 
 const runtimeModule = await import('../runtime.js')
 const { __internals } = runtimeModule
@@ -706,8 +711,7 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
   const { apply } = await import('../index.js')
   const workDir = fs.mkdtempSync(path.join(tmpDir, 'apply-'))
   // 私有 HOME 使用短路径：lark-cli 事件总线 Unix Socket 路径需不超过 100 字节。
-  const larkHome = fs.mkdtempSync('/tmp/fbm-lark-')
-  process.env.FEISHU_BOT_LARK_HOME = larkHome
+  const larkHome = testLarkHome
 
   const cli = path.join(workDir, 'fake-probe-cli.mjs')
   const probeLog = path.join(workDir, 'probe.log')
@@ -894,13 +898,16 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
   const clearDeadline = Date.now() + 3000
   while (fs.existsSync(larkConfigFile) && Date.now() < clearDeadline) await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(fs.existsSync(larkConfigFile), false)
-  delete process.env.FEISHU_BOT_LARK_HOME
+  // 等待 apply 触发的异步启动/清理收尾；FEISHU_BOT_LARK_HOME 保持指向测试目录直到 test.after，
+  // 不能在这里恢复默认路径，否则迟到的清理会删除真实的 ~/.dsh/feishu-bot-lark。
+  await new Promise((resolve) => setTimeout(resolve, 150))
   delete process.env.FAKE_PROBE_LOG
-  fs.rmSync(larkHome, { recursive: true, force: true })
 })
 
-test.after(() => {
+test.after(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 150))
   delete process.env.FEISHU_BOT_LARK_HOME
   delete process.env.FAKE_LARK_ENV_LOG
+  fs.rmSync(testLarkHome, { recursive: true, force: true })
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
