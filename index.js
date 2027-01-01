@@ -55,6 +55,8 @@ const AUTH_CACHE_MS = 10_000
 export const DEFAULT_BOT_ID = 'default'
 /** 旧版补丁配置里的 Bot 相关键字（迁移合并后从补丁清理）。 */
 const LEGACY_CONFIG_KEYS = ['bots', 'credentialsRevision', 'enabled', 'prompt', 'replyMode', 'model', 'workspace', 'tools', 'appId', 'output']
+/** Bot 指定模型时未显式给出推理级别时的默认值。 */
+const DEFAULT_REASONING_EFFORT = 'max'
 
 function asText(value) {
   return typeof value === 'string' ? value : value === undefined || value === null ? '' : String(value)
@@ -85,6 +87,12 @@ function normalizeBot(input, existing) {
   const rawModel = source.model === undefined ? base.model : source.model
   const rawModelId = rawModel && typeof rawModel === 'object' ? asText(rawModel.model).trim() : ''
   const rawProvider = rawModel && typeof rawModel === 'object' ? asText(rawModel.provider).trim() : ''
+  // 显式传空字符串表示该模型不使用推理级别；缺省字段则默认 max。
+  const hasEffortField = rawModel !== null && typeof rawModel === 'object'
+    && Object.prototype.hasOwnProperty.call(rawModel, 'reasoningEffort')
+  const rawEffort = hasEffortField
+    ? asText(rawModel.reasoningEffort).trim()
+    : DEFAULT_REASONING_EFFORT
   const rawWorkspace = source.workspace === undefined ? base.workspace : source.workspace
   const rawSkills = source.skills === undefined ? base.skills : source.skills
   const rawTools = source.tools === undefined ? base.tools : source.tools
@@ -100,7 +108,13 @@ function normalizeBot(input, existing) {
     prompt: asText(rawPrompt),
     replyMode: rawReplyMode === 'stream' ? 'stream' : 'text',
     group: normalizeGroupConfig(source.group, base.group),
-    model: rawProvider !== '' && rawModelId !== '' ? { provider: rawProvider, model: rawModelId } : null,
+    model: rawProvider !== '' && rawModelId !== ''
+      ? {
+          provider: rawProvider,
+          model: rawModelId,
+          ...(rawEffort === '' ? {} : { reasoningEffort: rawEffort }),
+        }
+      : null,
     workspace: asText(rawWorkspace).trim() === '' ? null : asText(rawWorkspace).trim(),
     skills: asStringArray(rawSkills),
     tools: asStringArray(rawTools),
@@ -543,22 +557,46 @@ export function apply(ctx, config) {
   /** 采集当前 DSH 可感知的模型 / 技能 / 工具 / 工作区清单（逐项容错，缺什么少什么）。 */
   async function collectCatalog() {
     const models = []
+    let defaultModel = null
     try {
       const modelController = ctx.get('modelController')
       if (modelController !== undefined) {
         const catalog = await modelController.catalog()
+        const fallback = catalog?.default
+        if (fallback !== null && typeof fallback === 'object'
+          && asText(fallback.provider) !== '' && asText(fallback.model) !== '') {
+          defaultModel = {
+            provider: asText(fallback.provider),
+            model: asText(fallback.model),
+            ...(asText(fallback.reasoningEffort) === '' ? {} : { reasoningEffort: asText(fallback.reasoningEffort) }),
+          }
+        }
         for (const group of catalog?.groups ?? []) {
           const providerId = asText(group?.id)
           const providerName = asText(group?.name) || providerId
           for (const model of group?.models ?? []) {
             const modelId = asText(model?.id)
             if (modelId === '') continue
+            const efforts = Array.isArray(model?.reasoning?.efforts)
+              ? model.reasoning.efforts
+                .filter((item) => item && asText(item.id) !== '')
+                .map((item) => ({
+                  id: asText(item.id),
+                  name: asText(item.name) || asText(item.id),
+                  ...(asText(item.description) === '' ? {} : { description: asText(item.description) }),
+                }))
+              : []
+            const defaultEffort = asText(model?.reasoning?.defaultEffort)
             models.push({
               value: `${providerId}/${modelId}`,
               provider: providerId,
               providerName,
               name: asText(model?.name) || modelId,
               description: asText(model?.description),
+              ...(efforts.length === 0 ? {} : {
+                reasoningEfforts: efforts,
+                ...(defaultEffort === '' ? {} : { defaultEffort }),
+              }),
             })
           }
         }
@@ -662,7 +700,7 @@ export function apply(ctx, config) {
       await Promise.all(presetScopes.map((scope) => scope.release()))
     }
 
-    return { models, skills: finalizeEntries(skillMap), tools: finalizeEntries(toolMap), workspaces }
+    return { models, defaultModel, skills: finalizeEntries(skillMap), tools: finalizeEntries(toolMap), workspaces }
   }
 
   /** 读取 JSON 请求体（上限 1 MiB）。 */

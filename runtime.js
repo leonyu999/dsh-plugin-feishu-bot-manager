@@ -17,10 +17,13 @@
  * - 会话挂到配置绑定的工作区；会话标题为「[Bot 名称] 首条消息内容」（压缩空白并按字节截断）。
  *   历史会话（旧版本生成的纯内容标题）在运行时启动或下次收到消息时自动补上当前 Bot 名称前缀；
  *   Bot 改名后也会换成新前缀，正文保持不变。
- * - 用户消息只包含飞书消息正文，不附加发送者头部或人设文本。
- * - Bot 偏好仅在会话创建时应用一次：selectModel（模型）、tools.restrict（工具白名单）、
+ * - 用户消息只包含飞书消息正文与媒体，不附加发送者头部或人设文本：
+ *   文本直接投递；图片下载后作为图片内容块；语音经 MiniMax 转写为文本（失败时回退为音频附件）；
+ *   文件 / 视频经 DSH 文件上传作为通用文件附件；富文本 post 按顺序拆分为文本与图片 / 视频。
+ * - Bot 偏好：selectModel（模型 + 推理级别）、tools.restrict（工具白名单）在会话创建时应用；
  *   人设（config.prompt）注册为 Agent 作用域的系统提示词段落（不作为对话消息进入历史）。
- *   已有会话（含进程重启后的冷会话）每次收消息前都会恢复 Agent 并确认人设段落。
+ *   已有会话（含进程重启后的冷会话）每次收消息前都会恢复 Agent、确认人设段落，
+ *   并在 Bot 配置的模型 / 推理级别与当前会话不一致时同步选择。
  * - 「/new」命令（含 /reset、/新会话 别名）：取消该聊天进行中的轮次、丢弃旧会话映射，
  *   并回复确认；不预建空会话，等下一条真实消息到来时才创建全新 DSH 会话，
  *   避免占位的空会话被 DSH Web 端「新会话」复用而串用 Bot 标题与人设。
@@ -40,6 +43,7 @@ import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import * as outputs from './outputs.js'
 import * as discussion from './discussion.js'
+import * as inbound from './inbound.js'
 
 /** 与运行时同目录的状态文件；环境变量 FEISHU_BOT_STATE_FILE 可覆盖（供测试使用）。 */
 const STATE_FILE = process.env.FEISHU_BOT_STATE_FILE || path.join(path.dirname(fileURLToPath(import.meta.url)), 'runtime-state.json')
@@ -488,13 +492,21 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
   const lastOutputFailureNotices = new Map()
 
   const output = outputs.normalizeOutputConfig(bot.output)
+  /** DSH 文件上传服务：用于把飞书文件 / 视频 / 语音等作为通用文件附件投递到会话。 */
+  const fileUploads = ctx.get?.('fileUploads') ?? null
   const botConfig = {
     prompt: typeof bot.prompt === 'string' ? bot.prompt : '',
     replyMode: bot.replyMode === 'stream' ? 'stream' : 'text',
     group: discussion.normalizeGroupConfig(bot.group),
     model: bot.model && typeof bot.model === 'object'
       && typeof bot.model.provider === 'string' && typeof bot.model.model === 'string'
-      ? { provider: bot.model.provider, model: bot.model.model }
+      ? {
+          provider: bot.model.provider,
+          model: bot.model.model,
+          reasoningEffort: typeof bot.model.reasoningEffort === 'string' && bot.model.reasoningEffort.trim() !== ''
+            ? bot.model.reasoningEffort.trim()
+            : 'max',
+        }
       : null,
     workspace: typeof bot.workspace === 'string' && bot.workspace !== '' ? bot.workspace : null,
     tools: Array.isArray(bot.tools) ? bot.tools.filter((item) => typeof item === 'string' && item !== '') : [],
@@ -640,6 +652,195 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
       })
       child.stdin.end(body === undefined ? '' : JSON.stringify(body))
     })
+  }
+
+  /** 读取一条消息的原始内容（body.content 原始 JSON 字符串与 msg_type）。 */
+  async function fetchRawMessage(messageId) {
+    const data = await larkApi('GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`)
+    const item = Array.isArray(data?.items) ? data.items[0] : undefined
+    if (item === undefined || item === null || typeof item !== 'object') {
+      throw new Error('读取消息原始内容失败：返回为空')
+    }
+    return {
+      messageType: asText(item.msg_type),
+      content: asText(item.body?.content),
+    }
+  }
+
+  /**
+   * 用 lark-cli 下载消息中的图片 / 文件资源到临时目录，读取为 Buffer 后清理临时文件。
+   * lark-cli 只允许写入 cwd、/tmp、~/files，因此临时目录优先放在 /tmp。
+   */
+  async function downloadMessageResource({ messageId, fileKey, resourceType, suggestedName }) {
+    let dir
+    try {
+      dir = await fs.promises.mkdtemp(path.join('/tmp', 'feishu-bot-in-'))
+    } catch {
+      dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'feishu-bot-in-'))
+    }
+    try {
+      const fallbackName = resourceType === 'image' ? 'image' : 'file.bin'
+      const filename = inbound.sanitizeInboundFilename(suggestedName, fallbackName)
+      const output = path.join(dir, filename)
+      const args = cliArgs([
+        'im', '+messages-resources-download',
+        '--message-id', messageId,
+        '--file-key', fileKey,
+        '--type', resourceType,
+        '--as', 'bot',
+        '--output', output,
+      ])
+      const data = await new Promise((resolve, reject) => {
+        let child
+        try {
+          child = spawn(larkCliPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...childEnv } })
+        } catch (error) {
+          reject(error)
+          return
+        }
+        let stdout = ''
+        let stderr = ''
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+          reject(new Error('下载飞书消息资源超时'))
+        }, MEDIA_SEND_TIMEOUT_MS)
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', (chunk) => { stdout += chunk })
+        child.stderr.on('data', (chunk) => { stderr += chunk })
+        child.on('error', (error) => {
+          clearTimeout(timer)
+          reject(error)
+        })
+        child.on('close', (code) => {
+          clearTimeout(timer)
+          let parsed = null
+          try { parsed = stdout.trim() === '' ? null : JSON.parse(stdout) } catch {}
+          if (code === 0 && parsed !== null && parsed.ok !== false) {
+            resolve(parsed.data ?? parsed)
+            return
+          }
+          const reason = parsed?.error?.message
+            ?? parsed?.msg
+            ?? ((stderr || stdout).trim().slice(0, 300))
+          reject(new Error(`下载飞书消息资源失败：${reason === '' || reason === undefined ? `退出码 ${code}` : reason}`))
+        })
+      })
+      const savedPath = asText(data?.saved_path) !== '' ? asText(data.saved_path) : output
+      const buffer = await fs.promises.readFile(savedPath)
+      return { buffer, filename: path.basename(savedPath) || filename }
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
+  /**
+   * 把一条非文本飞书消息（图片 / 语音 / 文件 / 视频 / 富文本等）转换为 DSH 提示内容：
+   * - 图片：下载并检测格式后转成 base64 图片内容块；
+   * - 语音：下载后调用 MiniMax 语音转写为文本；转写失败时改为投递原始音频文件并附说明；
+   * - 文件 / 视频：下载后交给 fileUploads 上传，作为通用文件附件投递；
+   * - 富文本：按顺序拆成文本与图片 / 视频条目。
+   * 返回 { content, files, preview }；不支持的消息类型返回 { unsupported: messageType }。
+   */
+  async function prepareInboundMessage(incoming, signal) {
+    const raw = await fetchRawMessage(incoming.messageId)
+    if (signal.aborted) throw new Error('消息处理已取消')
+    const parsed = inbound.parseInboundMessage(raw.messageType || incoming.messageType, raw.content)
+    if (parsed.unsupported !== undefined) return { unsupported: parsed.unsupported }
+    const content = []
+    const files = []
+    let imageIndex = 0
+    let audioIndex = 0
+    let audioTranscript = ''
+
+    for (const item of parsed.items) {
+      if (signal.aborted) throw new Error('消息处理已取消')
+      if (item.type === 'text') {
+        const value = asText(item.text).trim()
+        if (value !== '') content.push({ type: 'text', text: value })
+        continue
+      }
+      if (item.type === 'image') {
+        imageIndex += 1
+        const downloaded = await downloadMessageResource({
+          messageId: incoming.messageId,
+          fileKey: item.key,
+          resourceType: 'image',
+          suggestedName: `image-${imageIndex}`,
+        })
+        const mediaType = inbound.detectImageMediaType(downloaded.buffer)
+        if (mediaType === null) throw new Error('图片格式不受支持（仅支持 PNG、JPEG、WebP、GIF）')
+        content.push({
+          type: 'image',
+          mediaType,
+          data: downloaded.buffer.toString('base64'),
+          name: inbound.sanitizeInboundFilename(
+            downloaded.filename,
+            `image-${imageIndex}.${inbound.imageExtension(mediaType)}`,
+          ),
+        })
+        continue
+      }
+      if (item.type === 'audio') {
+        audioIndex += 1
+        const downloaded = await downloadMessageResource({
+          messageId: incoming.messageId,
+          fileKey: item.key,
+          resourceType: 'file',
+          suggestedName: `voice-${audioIndex}.ogg`,
+        })
+        let transcript = ''
+        let failure = ''
+        try {
+          const apiKey = await resolveTtsApiKey(output.tts.apiKeyRef)
+          if (apiKey === null) throw new Error(`未配置语音转写凭据（${output.tts.apiKeyRef}）`)
+          const baseUrl = output.tts.baseUrl || process.env.MINIMAX_API_HOST || inbound.DEFAULT_ASR_BASE_URL
+          const result = await inbound.transcribeWithMiniMax({
+            buffer: downloaded.buffer,
+            filename: downloaded.filename,
+            baseUrl,
+            apiKey,
+            signal,
+          })
+          transcript = result.text
+        } catch (error) {
+          if (signal.aborted) throw error
+          failure = errorMessage(error)
+          console.warn('[feishu-bot] 语音消息转写失败，改为投递原始音频文件:', failure)
+        }
+        if (transcript !== '') {
+          content.push({ type: 'text', text: transcript })
+          if (audioTranscript === '') audioTranscript = transcript
+        } else {
+          content.push({
+            type: 'text',
+            text: `[语音消息转写失败：${failure}。已附原始语音文件，请读取该文件了解用户说了什么。]`,
+          })
+          files.push({
+            name: inbound.sanitizeInboundFilename(downloaded.filename, `voice-${audioIndex}.ogg`),
+            buffer: downloaded.buffer,
+          })
+        }
+        continue
+      }
+      if (item.type === 'file') {
+        const downloaded = await downloadMessageResource({
+          messageId: incoming.messageId,
+          fileKey: item.key,
+          resourceType: 'file',
+          suggestedName: item.name || 'file',
+        })
+        files.push({
+          name: inbound.sanitizeInboundFilename(item.name || downloaded.filename, 'file.bin'),
+          buffer: downloaded.buffer,
+        })
+        continue
+      }
+    }
+    const preview = audioTranscript !== '' && parsed.preview === '[语音消息]'
+      ? audioTranscript
+      : parsed.preview
+    return { content, files, preview }
   }
 
   /** 机器人自身 open_id 与飞书应用显示名（群聊 @ 判断与讨论 @ 用）；失败时下次再试。 */
@@ -960,16 +1161,39 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     applyPersona(sessionId, agent)
   }
 
-  /** 会话创建时应用一次 Bot 偏好：模型、工具白名单与人设系统提示词。 */
-  async function applyBotPreferences(sessionId) {
-    if (botConfig.model?.provider && botConfig.model?.model) {
-      try {
-        await sessionController.selectModel({ sessionId, provider: botConfig.model.provider, model: botConfig.model.model })
-        console.log(`[feishu-bot] 会话 ${sessionId} 使用模型 ${botConfig.model.provider}/${botConfig.model.model}`)
-      } catch (error) {
+  /** 应用 Bot 指定模型与推理级别；推理级别不被模型支持时回退为模型默认。 */
+  async function applyBotModel(sessionId) {
+    const model = botConfig.model
+    if (!model?.provider || !model?.model) return
+    const reasoningEffort = typeof model.reasoningEffort === 'string' && model.reasoningEffort !== ''
+      ? model.reasoningEffort
+      : undefined
+    const selection = {
+      sessionId,
+      provider: model.provider,
+      model: model.model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    }
+    try {
+      await sessionController.selectModel(selection)
+      console.log(`[feishu-bot] 会话 ${sessionId} 使用模型 ${model.provider}/${model.model}${reasoningEffort === undefined ? '' : `（推理级别 ${reasoningEffort}）`}`)
+    } catch (error) {
+      if (reasoningEffort === undefined) {
         console.warn('[feishu-bot] 应用模型失败（使用默认模型）:', errorMessage(error))
+        return
+      }
+      try {
+        await sessionController.selectModel({ sessionId, provider: model.provider, model: model.model })
+        console.warn(`[feishu-bot] 推理级别 ${reasoningEffort} 应用失败，已回退为模型默认:`, errorMessage(error))
+      } catch (fallbackError) {
+        console.warn('[feishu-bot] 应用模型失败（使用默认模型）:', errorMessage(fallbackError))
       }
     }
+  }
+
+  /** 会话创建时应用一次 Bot 偏好：模型、工具白名单与人设系统提示词。 */
+  async function applyBotPreferences(sessionId) {
+    await applyBotModel(sessionId)
     const agent = await resolveLiveAgent(sessionId)
     if (botConfig.tools.length > 0 && agent !== undefined) {
       try {
@@ -1004,6 +1228,17 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
         if (wanted !== null) await renameSession(entry, wanted)
         // 老会话（含进程重启后的冷会话）也要恢复 Agent 并确保人设已注册为系统提示词。
         await ensurePersona(entry.sessionId)
+        // Bot 配置的模型 / 推理级别变更后，已有会话在下次收消息时同步为新选择。
+        const liveAgent = await resolveLiveAgent(entry.sessionId)
+        const currentModel = typeof liveAgent?.model?.current === 'function' ? liveAgent.model.current() : undefined
+        if (currentModel !== undefined && botConfig.model?.provider && botConfig.model?.model) {
+          const desiredEffort = botConfig.model.reasoningEffort ?? ''
+          if (currentModel.provider !== botConfig.model.provider
+            || currentModel.model !== botConfig.model.model
+            || (currentModel.reasoningEffort ?? '') !== desiredEffort) {
+            await applyBotModel(entry.sessionId)
+          }
+        }
         return { sessionId: entry.sessionId, entry, isNew: false, cursor: sessionState?.cursor }
       } catch (error) {
         console.warn('[feishu-bot] 已映射会话不可用，改为创建新会话:', errorMessage(error))
@@ -1473,20 +1708,40 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     }
     try {
       const text = incoming.text.trim()
-      if (text === '') {
-        if (incoming.messageType !== 'text') {
-          await sendTextSafe(incoming.chatId, `暂不支持该类型的消息（${incoming.messageType}），请发送文字消息。`)
+      const isTextMessage = incoming.messageType === 'text'
+      if (isTextMessage && text === '') return
+      let prepared
+      if (isTextMessage) {
+        prepared = { content: [{ type: 'text', text }], files: [], preview: text }
+      } else {
+        prepared = await prepareInboundMessage(incoming, ac.signal)
+        if (ac.signal.aborted) return
+        if (prepared.unsupported !== undefined) {
+          await sendTextSafe(incoming.chatId, `暂不支持该类型的消息（${prepared.unsupported}），请发送文字、图片、语音或文件。`)
+          return
         }
-        return
       }
-      const ensured = await ensureSession(chatKey, incoming, ac.signal)
+      const ensured = await ensureSession(chatKey, { ...incoming, text: prepared.preview }, ac.signal)
       const { sessionId } = ensured
+      const content = [...prepared.content]
+      for (const file of prepared.files) {
+        if (fileUploads === null) throw new Error('当前 DSH 未启用文件上传服务，无法接收文件消息')
+        const upload = await fileUploads.uploadStream({
+          sessionId,
+          data: (async function* () { yield file.buffer })(),
+          signal: ac.signal,
+          name: file.name,
+        })
+        content.push({ type: 'file', receiptId: upload.receiptId })
+      }
+      if (ac.signal.aborted) return
+      if (content.length === 0) throw new Error('消息中没有可投递的内容')
       const promptRequest = {
         requestId: newRequestId(),
         sessionId,
         mode: 'queue',
-        // 只把飞书客户端发送的正文作为用户输入。
-        content: [{ type: 'text', text }],
+        // 只把飞书客户端发送的正文与媒体作为用户输入。
+        content,
       }
       const waitRequest = {
         sessionId,

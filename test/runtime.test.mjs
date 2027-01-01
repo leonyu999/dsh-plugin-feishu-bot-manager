@@ -751,6 +751,31 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
       }
       if (name === 'credentials') return credentials
       if (name === 'sessionController') return {}
+      if (name === 'modelController') {
+        return {
+          async catalog() {
+            return {
+              default: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'max' },
+              groups: [{
+                id: 'minimax-cn',
+                name: 'MiniMax',
+                models: [{
+                  id: 'DeepSeek-Flash',
+                  name: 'DeepSeek Flash',
+                  reasoning: {
+                    efforts: [
+                      { id: 'low', name: 'Low' },
+                      { id: 'high', name: 'High' },
+                      { id: 'max', name: 'Max' },
+                    ],
+                    defaultEffort: 'high',
+                  },
+                }],
+              }],
+            }
+          },
+        }
+      }
       return undefined
     },
     effect(callback) {
@@ -807,6 +832,17 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
   assert.equal(readStoreBots()[0].appId, 'cli_test_app')
   assert.deepEqual(store.get('feishu-bot/secrets').payload.bots.default, { appId: 'cli_test_app', appSecret: 'cli_secret_value' })
   assert.equal(JSON.stringify(ctx.fiber.entry.config).includes('cli_secret_value'), false)
+  // 模型目录接口返回推理级别档位与目录默认模型。
+  const catalogRes = await callApi('GET', '/feishu-bot/api/catalog')
+  assert.equal(catalogRes.status, 200)
+  assert.deepEqual(catalogRes.json.defaultModel, { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'max' })
+  assert.equal(catalogRes.json.models[0].value, 'minimax-cn/DeepSeek-Flash')
+  assert.deepEqual(catalogRes.json.models[0].reasoningEfforts, [
+    { id: 'low', name: 'Low' },
+    { id: 'high', name: 'High' },
+    { id: 'max', name: 'Max' },
+  ])
+  assert.equal(catalogRes.json.models[0].defaultEffort, 'high')
   // 旧版补丁字段由插件自动清理（bots.json 已是唯一配置来源），保留 dataDir / larkCliPath。
   const legacyKeys = ['bots', 'credentialsRevision', 'enabled', 'prompt', 'replyMode', 'model', 'workspace', 'tools', 'appId', 'output']
   const cleanupDeadline = Date.now() + 2000
@@ -866,6 +902,26 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
   assert.equal(invalidMode.status, 200)
   assert.equal(invalidMode.json.bot.replyMode, 'text')
 
+  // 指定模型未给推理级别时默认 max；显式给值保留；显式空字符串表示该模型不使用推理级别。
+  const defaultEffort = await callApi('POST', '/feishu-bot/api/bots', {
+    id: 'default', name: '测试 Bot', enabled: false, appId: 'cli_test_app',
+    model: { provider: 'minimax-cn', model: 'DeepSeek-Flash' },
+  })
+  assert.equal(defaultEffort.status, 200)
+  assert.deepEqual(defaultEffort.json.bot.model, { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'max' })
+  const explicitEffort = await callApi('POST', '/feishu-bot/api/bots', {
+    id: 'default', name: '测试 Bot', enabled: false, appId: 'cli_test_app',
+    model: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'high' },
+  })
+  assert.equal(explicitEffort.status, 200)
+  assert.deepEqual(explicitEffort.json.bot.model, { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'high' })
+  const noEffort = await callApi('POST', '/feishu-bot/api/bots', {
+    id: 'default', name: '测试 Bot', enabled: false, appId: 'cli_test_app',
+    model: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: '' },
+  })
+  assert.equal(noEffort.status, 200)
+  assert.deepEqual(noEffort.json.bot.model, { provider: 'minimax-cn', model: 'DeepSeek-Flash' })
+
   // 新建第二个 Bot（配置自己的凭据）成功。
   const second = await callApi('POST', '/feishu-bot/api/bots', {
     name: '第二个 Bot', enabled: true, appId: 'cli_second_app', appSecret: 'cli_second_secret',
@@ -902,6 +958,244 @@ test('apply：配置 App ID / App Secret 写入凭据库与私有 lark-cli 配�
   // 不能在这里恢复默认路径，否则迟到的清理会删除真实的 ~/.dsh/feishu-bot-lark。
   await new Promise((resolve) => setTimeout(resolve, 150))
   delete process.env.FAKE_PROBE_LOG
+})
+
+test('createRuntime：Bot 指定模型时传入推理级别，不支持时回退模型默认', async () => {
+  const fakeCli = path.join(tmpDir, 'fake-model-cli.mjs')
+  const script = [
+    '#!/usr/bin/env node',
+    "const args = process.argv.slice(2)",
+    "if (args[0] === 'event' && args[1] === 'consume') {",
+    "  process.stderr.write('[event] ready event_key=' + args[2] + '\\n')",
+    '  const event = {',
+    "    type: 'im.message.receive_v1',",
+    "    chat_id: 'oc_model_chat',",
+    "    message_id: 'om_model_1',",
+    "    content: '你好',",
+    "    message_type: 'text',",
+    "    sender_type: 'user',",
+    "    chat_type: 'p2p',",
+    '  }',
+    '  process.stdout.write(JSON.stringify(event) + "\\n")',
+    '  process.stdin.resume()',
+    "  process.stdin.on('end', () => process.exit(0))",
+    '  setInterval(() => {}, 1000)',
+    '} else {',
+    "  process.stdin.resume()",
+    "  process.stdin.on('data', () => {})",
+    "  process.stdin.on('end', () => { process.stdout.write('{\"ok\":true,\"data\":{\"reaction_id\":\"r\"}}\\n'); process.exit(0) })",
+    '}',
+  ].join('\n')
+  fs.writeFileSync(fakeCli, script, 'utf8')
+  fs.chmodSync(fakeCli, 0o755)
+  const selections = []
+  const sessionController = {
+    async create() { return { sessionId: 'session_model_1' } },
+    async state() { return { cursor: 1 } },
+    async rename() {},
+    async selectModel(input) {
+      selections.push(input)
+      if (input.reasoningEffort !== undefined) throw new Error('模型不支持该推理级别')
+    },
+    async resolveAgent() { return { error: { message: '测试中无 live agent' } } },
+    async prompt() {},
+    async wait() { return { reason: 'idle', output: { records: [] }, state: { cursor: 2 } } },
+    async cancel() {},
+  }
+  const runtime = runtimeModule.createRuntime({
+    ctx: { get: () => undefined },
+    bots: [{
+      id: 'model-bot', name: '模型测试 Bot', enabled: true, appId: '', prompt: '', replyMode: 'text',
+      model: { provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'max' },
+      workspace: null, skills: [], tools: [], output: {},
+    }],
+    secrets: { 'model-bot': null },
+    larkCliPath: fakeCli,
+    sessionController,
+    larkHome: '',
+    baseEnv: { ...process.env },
+  })
+  try {
+    await runtime.ready
+    const deadline = Date.now() + 5000
+    while (selections.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(selections.length, 2)
+    assert.deepEqual(selections[0], {
+      sessionId: 'session_model_1', provider: 'minimax-cn', model: 'DeepSeek-Flash', reasoningEffort: 'max',
+    })
+    assert.deepEqual(selections[1], {
+      sessionId: 'session_model_1', provider: 'minimax-cn', model: 'DeepSeek-Flash',
+    })
+  } finally {
+    runtime.dispose()
+  }
+})
+
+test('createRuntime：入站图片/文件/语音与富文本多模态投递到 DSH 会话', async () => {
+  const logFile = path.join(tmpDir, 'media-sent.log')
+  const fakeCli = path.join(tmpDir, 'fake-lark-cli-media.mjs')
+  const script = [
+    '#!/usr/bin/env node',
+    "import fs from 'node:fs'",
+    'const args = process.argv.slice(2)',
+    'const envLog = process.env.FAKE_LARK_LOG',
+    "if (args[0] === 'event' && args[1] === 'consume') {",
+    "  process.stderr.write('[event] ready event_key=' + args[2] + '\\n')",
+    '  const events = [',
+    "    { type: 'im.message.receive_v1', chat_id: 'oc_media_chat', message_id: 'om_img_1', content: '[Image: img_test]', message_type: 'image', sender_type: 'user', chat_type: 'p2p' },",
+    "    { type: 'im.message.receive_v1', chat_id: 'oc_media_chat', message_id: 'om_file_1', content: '[File]', message_type: 'file', sender_type: 'user', chat_type: 'p2p' },",
+    "    { type: 'im.message.receive_v1', chat_id: 'oc_media_chat', message_id: 'om_audio_1', content: '[Audio]', message_type: 'audio', sender_type: 'user', chat_type: 'p2p' },",
+    "    { type: 'im.message.receive_v1', chat_id: 'oc_media_chat', message_id: 'om_sticker_1', content: '[Sticker]', message_type: 'sticker', sender_type: 'user', chat_type: 'p2p' },",
+    '  ]',
+    "  for (const event of events) process.stdout.write(JSON.stringify(event) + '\\n')",
+    '  process.stdin.resume()',
+    '  setInterval(() => {}, 1000)',
+    "} else if (args[0] === 'api' && args[1] === 'GET') {",
+    "  const id = args[2].split('/').pop()",
+    '  const raw = {',
+    "    om_img_1: { msg_type: 'image', body: { content: JSON.stringify({ image_key: 'img_test' }) } },",
+    "    om_file_1: { msg_type: 'file', body: { content: JSON.stringify({ file_key: 'file_test', file_name: '历史笔记.pdf' }) } },",
+    "    om_audio_1: { msg_type: 'audio', body: { content: JSON.stringify({ file_key: 'voice_test', duration: 3200 }) } },",
+    "    om_sticker_1: { msg_type: 'sticker', body: { content: JSON.stringify({ file_key: 'sticker_key' }) } },",
+    '  }[id]',
+    "  process.stdout.write(JSON.stringify(raw ? { ok: true, data: { items: [raw] } } : { ok: false, error: { message: 'not found' } }) + '\\n')",
+    '  process.exit(0)',
+    "} else if (args[0] === 'im' && args[1] === '+messages-resources-download') {",
+    "  const out = args[args.indexOf('--output') + 1]",
+    "  const key = args[args.indexOf('--file-key') + 1]",
+    '  let target = out',
+    '  let bytes = null',
+    "  if (key === 'img_test') { target = out + '.png'; bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]) }",
+    "  else if (key === 'file_test') { bytes = Buffer.from('%PDF-1.4\\n历史测试文件\\n', 'utf8') }",
+    "  else if (key === 'voice_test') { bytes = Buffer.from('OggS-fake-voice-bytes', 'utf8') }",
+    "  if (bytes === null) { process.stdout.write(JSON.stringify({ ok: false, error: { message: 'unexpected key ' + key } }) + '\\n'); process.exit(1) }",
+    '  fs.writeFileSync(target, bytes)',
+    "  process.stdout.write(JSON.stringify({ ok: true, data: { saved_path: target, size_bytes: bytes.length } }) + '\\n')",
+    '  process.exit(0)',
+    "} else if (args[0] === 'api' && args[1] === 'POST') {",
+    "  process.stdout.write(JSON.stringify({ ok: true, data: { reaction_id: 'reaction_test' } }) + '\\n')",
+    '  process.exit(0)',
+    "} else if (args[0] === 'im' && args[1] === '+messages-send') {",
+    "  let body = ''",
+    "  process.stdin.setEncoding('utf8')",
+    "  process.stdin.on('data', (chunk) => { body += chunk })",
+    "  process.stdin.on('end', () => {",
+    "    fs.appendFileSync(envLog, JSON.stringify({ args, body }) + '\\n')",
+    "    process.stdout.write('{\"ok\":true}\\n')",
+    '    process.exit(0)',
+    '  })',
+    '} else {',
+    '  process.exit(1)',
+    '}',
+  ].join('\n')
+  fs.writeFileSync(fakeCli, script, 'utf8')
+  fs.chmodSync(fakeCli, 0o755)
+  fs.writeFileSync(logFile, '')
+  process.env.FAKE_LARK_LOG = logFile
+
+  const prompts = []
+  const renamed = []
+  const uploads = []
+  const asrCalls = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    asrCalls.push({ url: String(url), authorization: init?.headers?.authorization })
+    return new Response(JSON.stringify({ text: '蔡伦是哪个时期的人？', duration: 3.2 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  const fileUploads = {
+    async uploadStream(request) {
+      const chunks = []
+      for await (const chunk of request.data) chunks.push(Buffer.from(chunk))
+      uploads.push({ sessionId: request.sessionId, name: request.name, buffer: Buffer.concat(chunks) })
+      return { receiptId: `receipt-${uploads.length}` }
+    },
+  }
+  const sessionController = {
+    async create() { return { sessionId: 'session_media_1' } },
+    async state() { return { cursor: 5 } },
+    async rename(input) { renamed.push(input) },
+    async selectModel() {},
+    async resolveAgent() { return { error: { message: '测试中无 live agent' } } },
+    async prompt(input) { prompts.push(input) },
+    async wait() {
+      return {
+        reason: 'idle',
+        output: { records: [{ event: { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '收到' }] } } } }] },
+        state: { cursor: 9 },
+      }
+    },
+    async cancel() {},
+  }
+  const ctx = {
+    get: (name) => {
+      if (name === 'fileUploads') return fileUploads
+      if (name === 'credentials') {
+        return {
+          resolve: async (ref) => (ref === 'MINIMAX_API_KEY' ? { value: 'test-minimax-key' } : undefined),
+        }
+      }
+      return undefined
+    },
+  }
+  const runtime = runtimeModule.createRuntime({
+    ctx,
+    bots: [{
+      id: 'media-bot', name: '媒体测试', enabled: true, appId: '', prompt: '', replyMode: 'text',
+      model: null, workspace: null, skills: [], tools: [],
+      output: { tts: { enabled: false, apiKeyRef: 'MINIMAX_API_KEY' } },
+    }],
+    secrets: { 'media-bot': null },
+    larkCliPath: fakeCli,
+    sessionController,
+    larkHome: '',
+    baseEnv: { ...process.env },
+  })
+  try {
+    await runtime.ready
+    const deadline = Date.now() + 8000
+    let sent = []
+    while (Date.now() < deadline) {
+      if (prompts.length === 3) {
+        sent = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+        if (sent.some((entry) => entry.body.includes('暂不支持该类型的消息'))) break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.equal(prompts.length, 3)
+
+    // 1) 图片：base64 图片内容块
+    assert.equal(prompts[0].content.length, 1)
+    assert.equal(prompts[0].content[0].type, 'image')
+    assert.equal(prompts[0].content[0].mediaType, 'image/png')
+    assert.equal(prompts[0].content[0].name, 'image-1.png')
+    assert.equal(Buffer.from(prompts[0].content[0].data, 'base64')[0], 0x89)
+
+    // 2) 文件：上传回执文件块，保留原始文件名
+    assert.equal(prompts[1].content.length, 1)
+    assert.deepEqual(prompts[1].content[0], { type: 'file', receiptId: 'receipt-1' })
+    assert.equal(uploads.length, 1)
+    assert.equal(uploads[0].sessionId, 'session_media_1')
+    assert.equal(uploads[0].name, '历史笔记.pdf')
+    assert.ok(uploads[0].buffer.equals(Buffer.from('%PDF-1.4\n历史测试文件\n', 'utf8')))
+
+    // 3) 语音：MiniMax 转写文本
+    assert.deepEqual(prompts[2].content, [{ type: 'text', text: '蔡伦是哪个时期的人？' }])
+    assert.equal(asrCalls.length, 1)
+    assert.equal(asrCalls[0].url, 'https://api.minimaxi.com/v1/speech_to_text')
+    assert.equal(asrCalls[0].authorization, 'Bearer test-minimax-key')
+
+    // 4) 表情包：提示暂不支持
+    assert.ok(sent.some((entry) => entry.body.includes('暂不支持该类型的消息（sticker）')), '应当回复表情包暂不支持')
+
+    // 首条消息（图片）用于会话标题
+    assert.equal(renamed[0]?.title, '[媒体测试] [图片]')
+  } finally {
+    globalThis.fetch = originalFetch
+    runtime.dispose()
+  }
 })
 
 test.after(async () => {

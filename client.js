@@ -22,6 +22,9 @@ window.__ModuleLoader__.load({
     const STATUS_POLL_MS = 5000;
     const DEFAULT_OUTPUT_FILE_TYPES = 'png, jpg, jpeg, gif, webp, mp4, mov, m4v, webm, html, htm, md, markdown, csv';
     const DEFAULT_TTS_VOICE = 'Robot_Armor';
+    /** 新 Bot 的默认模型与默认推理级别。 */
+    const DEFAULT_BOT_MODEL = 'minimax-cn/DeepSeek-Flash';
+    const DEFAULT_REASONING_EFFORT = 'max';
 
     // MiniMax 官方系统音色快照（与企微 Bot 管理页共用同一份清单），用于 TTS 音色下拉选择。
     // feishu-system-voices:begin
@@ -448,6 +451,7 @@ window.__ModuleLoader__.load({
       'badge.enabled.off': '已停用',
       'badge.secret.default': 'lark-cli 默认配置',
       'badge.model': '模型：{v}',
+      'badge.reasoning': '推理：{v}',
       'badge.workspace': '工作区：{v}',
       'badge.skills': '技能 {n}',
       'badge.skills.all': '技能：全部',
@@ -468,6 +472,11 @@ window.__ModuleLoader__.load({
       'field.prompt.placeholder': '该机器人的系统提示词，留空使用默认',
       'field.model': '模型',
       'field.model.none': '跟随默认模型',
+      'field.reasoningEffort': '推理级别',
+      'field.reasoningEffort.hint': '所选模型支持的推理强度档位；新建 Bot 默认 max（最大推理强度）。',
+      'field.reasoningEffort.noModel': '选择模型后可设置推理级别',
+      'field.reasoningEffort.unsupported': '该模型不支持推理级别',
+      'field.reasoningEffort.unknownModel': '当前模型不在可用目录中，推理级别按已保存配置显示',
       'field.workspace': '绑定工作区',
       'field.workspace.none': '不绑定工作区',
       'field.tools': '可用工具',
@@ -544,6 +553,7 @@ window.__ModuleLoader__.load({
       'badge.enabled.off': 'Disabled',
       'badge.secret.default': 'lark-cli default config',
       'badge.model': 'Model: {v}',
+      'badge.reasoning': 'Reasoning: {v}',
       'badge.workspace': 'Workspace: {v}',
       'badge.skills': 'Skills {n}',
       'badge.skills.all': 'Skills: all',
@@ -564,6 +574,11 @@ window.__ModuleLoader__.load({
       'field.prompt.placeholder': 'System prompt for this bot; empty uses the default',
       'field.model': 'Model',
       'field.model.none': 'Follow the default model',
+      'field.reasoningEffort': 'Reasoning effort',
+      'field.reasoningEffort.hint': 'Reasoning effort supported by the selected model; new bots default to max.',
+      'field.reasoningEffort.noModel': 'Select a model to set reasoning effort',
+      'field.reasoningEffort.unsupported': 'This model has no reasoning effort options',
+      'field.reasoningEffort.unknownModel': 'The current model is not in the available catalog; showing the saved reasoning effort',
       'field.workspace': 'Bound workspace',
       'field.workspace.none': 'No workspace binding',
       'field.tools': 'Available tools',
@@ -748,13 +763,60 @@ window.__ModuleLoader__.load({
       ]);
     }
 
+    /* ---------- 模型与推理级别辅助 ---------- */
+    function modelInfoOf(catalog, modelValue) {
+      if (!modelValue) return null;
+      const list = Array.isArray(catalog?.models) ? catalog.models : [];
+      return list.find((item) => item && item.value === modelValue) ?? null;
+    }
+
+    function reasoningEffortsOf(info) {
+      return Array.isArray(info?.reasoningEfforts)
+        ? info.reasoningEfforts.filter((item) => item && item.id)
+        : [];
+    }
+
+    /** 解析推理级别：优先保留当前值；不支持时回退 max，再回退模型默认 / 首档。 */
+    function resolveReasoningEffort(info, wanted) {
+      const efforts = reasoningEffortsOf(info);
+      if (efforts.length === 0) return '';
+      const ids = efforts.map((item) => item.id);
+      const preferred = typeof wanted === 'string' ? wanted.trim() : '';
+      if (preferred !== '' && ids.includes(preferred)) return preferred;
+      if (ids.includes(DEFAULT_REASONING_EFFORT)) return DEFAULT_REASONING_EFFORT;
+      const fallback = typeof info?.defaultEffort === 'string' ? info.defaultEffort : '';
+      if (fallback !== '' && ids.includes(fallback)) return fallback;
+      return ids[0];
+    }
+
+    /** 新 Bot 的默认模型：优先 minimax-cn / DeepSeek-Flash，其次目录默认模型。 */
+    function defaultBotModelOf(catalog) {
+      const list = Array.isArray(catalog?.models) ? catalog.models : [];
+      if (list.some((item) => item && item.value === DEFAULT_BOT_MODEL)) return DEFAULT_BOT_MODEL;
+      const fallback = catalog?.defaultModel;
+      if (fallback && typeof fallback.provider === 'string' && typeof fallback.model === 'string') {
+        const value = `${fallback.provider}/${fallback.model}`;
+        if (list.some((item) => item && item.value === value)) return value;
+      }
+      return '';
+    }
+
     /* ---------- 草稿转换 ---------- */
-    function botToDraft(bot) {
+    function botToDraft(bot, catalog) {
       const output = bot?.output && typeof bot.output === 'object' ? bot.output : {};
       const tts = output.tts && typeof output.tts === 'object' ? output.tts : {};
       const model = bot?.model && typeof bot.model === 'object' && bot.model.model
         ? `${bot.model.provider ?? ''}/${bot.model.model}`
         : '';
+      const storedEffort = bot?.model && typeof bot.model === 'object' && typeof bot.model.reasoningEffort === 'string'
+        ? bot.model.reasoningEffort.trim()
+        : '';
+      const modelInfo = modelInfoOf(catalog, model);
+      const reasoningEffort = model === ''
+        ? ''
+        : (modelInfo === null
+            ? (storedEffort || DEFAULT_REASONING_EFFORT)
+            : resolveReasoningEffort(modelInfo, storedEffort || DEFAULT_REASONING_EFFORT));
       const group = bot?.group && typeof bot.group === 'object' ? bot.group : {};
       return {
         id: bot?.id,
@@ -769,6 +831,7 @@ window.__ModuleLoader__.load({
         groupTrigger: group.trigger === 'all' || group.trigger === 'off' ? group.trigger : 'mention',
         groupDiscussion: group.discussion === 'participant' || group.discussion === 'host' ? group.discussion : 'off',
         model,
+        reasoningEffort,
         workspace: bot?.workspace ?? '',
         skills: Array.isArray(bot?.skills) ? bot.skills : [],
         tools: Array.isArray(bot?.tools) ? bot.tools : [],
@@ -781,8 +844,13 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function newDraft() {
-      return botToDraft({ name: '', enabled: true, appId: '' });
+    function newDraft(catalog) {
+      const model = defaultBotModelOf(catalog);
+      return {
+        ...botToDraft({ name: '', enabled: true, appId: '' }, catalog),
+        model,
+        reasoningEffort: model === '' ? '' : resolveReasoningEffort(modelInfoOf(catalog, model), DEFAULT_REASONING_EFFORT),
+      };
     }
 
     function draftToPayload(draft) {
@@ -798,7 +866,13 @@ window.__ModuleLoader__.load({
           trigger: draft.groupTrigger === 'all' || draft.groupTrigger === 'off' ? draft.groupTrigger : 'mention',
           discussion: draft.groupDiscussion === 'participant' || draft.groupDiscussion === 'host' ? draft.groupDiscussion : 'off',
         },
-        model: draft.model ? { provider: draft.model.slice(0, slash), model: draft.model.slice(slash + 1) } : null,
+        model: draft.model
+          ? {
+              provider: draft.model.slice(0, slash),
+              model: draft.model.slice(slash + 1),
+              reasoningEffort: typeof draft.reasoningEffort === 'string' ? draft.reasoningEffort.trim() : '',
+            }
+          : null,
         workspace: draft.workspace,
         skills: draft.skills,
         tools: draft.tools,
@@ -888,6 +962,9 @@ window.__ModuleLoader__.load({
       const modelName = bot.model && bot.model.model
         ? `${bot.model.provider ? `${bot.model.provider} / ` : ''}${bot.model.model}`
         : null;
+      const modelEffort = bot.model && bot.model.model && typeof bot.model.reasoningEffort === 'string' && bot.model.reasoningEffort !== ''
+        ? bot.model.reasoningEffort
+        : null;
       const runtimeState = bot.runtime?.state ?? 'stopped';
       const runtimeClass = runtimeBadgeClass(runtimeState);
       const runtimeTitle = bot.runtime?.error ? `${runtimeState}: ${bot.runtime.error}` : runtimeState;
@@ -912,6 +989,7 @@ window.__ModuleLoader__.load({
           ]),
           h('div', { className: 'fbm-badges' }, [
             modelName ? h('span', { className: 'fbm-badge', key: 'm' }, t('badge.model', { v: modelName })) : null,
+            modelEffort ? h('span', { className: 'fbm-badge', key: 'me' }, t('badge.reasoning', { v: modelEffort })) : null,
             bot.workspace ? h('span', { className: 'fbm-badge', key: 'w' }, t('badge.workspace', { v: bot.workspace })) : null,
             (bot.skills?.length ?? 0) > 0
               ? h('span', { className: 'fbm-badge', key: 'sk' }, t('badge.skills', { n: bot.skills.length }))
@@ -946,6 +1024,29 @@ window.__ModuleLoader__.load({
         }
         return [...map.entries()];
       }, [catalog.models]);
+      const selectedModelInfo = useMemo(() => modelInfoOf(catalog, draft.model), [catalog.models, draft.model]);
+      const effortOptions = useMemo(() => reasoningEffortsOf(selectedModelInfo), [selectedModelInfo]);
+      const modelChosen = typeof draft.model === 'string' && draft.model !== '';
+      const effortValue = typeof draft.reasoningEffort === 'string' ? draft.reasoningEffort : '';
+      const hasCustomEffort = effortValue !== '' && !effortOptions.some((item) => item.id === effortValue);
+      const reasoningOptions = effortOptions.length > 0
+        ? [
+            ...(hasCustomEffort ? [{ id: effortValue, name: effortValue }] : []),
+            ...effortOptions,
+          ]
+        : (effortValue !== ''
+            ? [{ id: effortValue, name: effortValue }]
+            : [{ id: '', name: t('field.reasoningEffort.unsupported') }]);
+      const reasoningDisabled = !modelChosen
+        || (selectedModelInfo !== null && effortOptions.length === 0)
+        || (selectedModelInfo === null && effortValue === '');
+      const reasoningHint = !modelChosen
+        ? t('field.reasoningEffort.noModel')
+        : selectedModelInfo === null
+          ? t('field.reasoningEffort.unknownModel')
+          : effortOptions.length === 0
+            ? t('field.reasoningEffort.unsupported')
+            : t('field.reasoningEffort.hint');
 
       return h('form', {
         className: 'fbm-form',
@@ -1080,11 +1181,35 @@ window.__ModuleLoader__.load({
           ]),
           h('div', { className: 'fbm-field', key: 'f-model' }, [
             h('span', { className: 'fbm-label' }, t('field.model')),
-            h('select', { className: 'fbm-select', value: draft.model, onChange: (e) => set({ model: e.target.value }) }, [
+            h('select', {
+              className: 'fbm-select',
+              value: draft.model,
+              onChange: (e) => {
+                const value = e.target.value;
+                if (value === '') {
+                  set({ model: '', reasoningEffort: '' });
+                  return;
+                }
+                set({
+                  model: value,
+                  reasoningEffort: resolveReasoningEffort(modelInfoOf(catalog, value), draft.reasoningEffort || DEFAULT_REASONING_EFFORT),
+                });
+              },
+            }, [
               h('option', { key: 'none', value: '' }, t('field.model.none')),
               ...modelGroups.map(([providerName, group]) => h('optgroup', { key: providerName, label: providerName },
                 group.options.map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
             ]),
+          ]),
+          h('div', { className: 'fbm-field', key: 'f-reasoningEffort' }, [
+            h('span', { className: 'fbm-label' }, t('field.reasoningEffort')),
+            h('select', {
+              className: 'fbm-select',
+              value: effortValue,
+              disabled: reasoningDisabled,
+              onChange: (e) => set({ reasoningEffort: e.target.value }),
+            }, reasoningOptions.map((option) => h('option', { key: option.id || 'none', value: option.id }, option.name || option.id))),
+            h('span', { className: 'fbm-hint' }, reasoningHint),
           ]),
           h('div', { className: 'fbm-field', key: 'f-workspace' }, [
             h('span', { className: 'fbm-label' }, t('field.workspace')),
@@ -1151,7 +1276,7 @@ window.__ModuleLoader__.load({
       const t = useMemo(() => makeT(locale), [locale]);
 
       const [bots, setBots] = useState(null);
-      const [catalog, setCatalog] = useState({ models: [], skills: [], tools: [], workspaces: [] });
+      const [catalog, setCatalog] = useState({ models: [], skills: [], tools: [], workspaces: [], defaultModel: null });
       const [status, setStatus] = useState({ larkCli: null });
       const [loading, setLoading] = useState(true);
       const [saving, setSaving] = useState(false);
@@ -1179,6 +1304,7 @@ window.__ModuleLoader__.load({
             skills: Array.isArray(catalogRes?.skills) ? catalogRes.skills : [],
             tools: Array.isArray(catalogRes?.tools) ? catalogRes.tools : [],
             workspaces: Array.isArray(catalogRes?.workspaces) ? catalogRes.workspaces : [],
+            defaultModel: catalogRes?.defaultModel ?? null,
           });
         } catch (error) {
           setNotice({ ok: false, message: `${t('error.load')}: ${error instanceof Error ? error.message : String(error)}` });
@@ -1301,7 +1427,7 @@ window.__ModuleLoader__.load({
                     h('button', {
                       className: 'fbm-button fbm-button-primary',
                       type: 'button',
-                      onClick: () => setEditing(newDraft()),
+                      onClick: () => setEditing(newDraft(catalog)),
                       key: 'new',
                     }, t('action.new')),
                   ]),
@@ -1313,7 +1439,7 @@ window.__ModuleLoader__.load({
                     : h('div', { key: 'rows' }, (bots ?? []).map((bot) => h(BotRow, {
                         key: bot.id,
                         bot,
-                        onEdit: () => setEditing(botToDraft(bot)),
+                        onEdit: () => setEditing(botToDraft(bot, catalog)),
                         onDelete: () => remove(bot),
                         onToggle: () => toggle(bot),
                         t,

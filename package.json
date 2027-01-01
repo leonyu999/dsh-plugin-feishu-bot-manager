@@ -30,6 +30,7 @@
     "bot-store.js",
     "runtime.js",
     "discussion.js",
+    "inbound.js",
     "outputs.js",
     "credentials.js",
     "client.js",
