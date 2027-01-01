@@ -15,7 +15,7 @@ DSH 左侧栏插件：飞书 Bot 长连接桥接管理（支持同时接入多�
 在 dsh 的「添加插件」对话框中粘贴本仓库地址（推荐固定到完整 commit，可获得后续更新能力）：
 
 ```text
-https://github.com/leonyu999/dsh-plugin-feishu-bot-manager
+https://github.com/leonyu999/dsh-plugin-feishu-bot-manager#4140f93dd991581ee7464342ce6e5b010f1150a6
 ```
 
 或使用 CLI：
