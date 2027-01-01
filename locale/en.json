@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Feishu bot manager",
+    "description": "Adds a Feishu bot panel to the DSH sidebar: receives bot messages over lark-cli's Feishu WebSocket long connection, maps one Feishu chat to one DSH session in the bound workspace, and sends replies back to the original chat. Replies can be sent either as one-shot plain text or as a CardKit streaming card, switchable in the panel. Supports multimodal output: local files delivered with present or local Markdown images in replies can be sent to Feishu according to an allowlist, with optional MiniMax TTS voice replies. Configure the Feishu app App ID and App Secret, or leave both empty to use lark-cli's default config; the App Secret is stored only in the local credential store, never in config files. Also configure the system prompt, model, bound workspace, and tool allowlist; send /new to start a fresh DSH session and /tts on|only|off to switch voice modes.",
+    "detail": "docs/DETAIL.md"
+  }
+}
