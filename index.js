@@ -45,6 +45,7 @@ import {
   profileNameForBot,
 } from './credentials.js'
 import { normalizeOutputConfig } from './outputs.js'
+import { normalizeGroupConfig } from './discussion.js'
 
 /** 本插件 API 的路由前缀（绝对路径，无尾斜杠）。 */
 const API_PREFIX = '/feishu-bot/api'
@@ -98,6 +99,7 @@ function normalizeBot(input, existing) {
     appId: asText(source.appId ?? base.appId).trim(),
     prompt: asText(rawPrompt),
     replyMode: rawReplyMode === 'stream' ? 'stream' : 'text',
+    group: normalizeGroupConfig(source.group, base.group),
     model: rawProvider !== '' && rawModelId !== '' ? { provider: rawProvider, model: rawModelId } : null,
     workspace: asText(rawWorkspace).trim() === '' ? null : asText(rawWorkspace).trim(),
     skills: asStringArray(rawSkills),
@@ -224,10 +226,10 @@ export function apply(ctx, config) {
   const entry = ctx.fiber !== undefined ? ctx.fiber.entry : undefined
   if (entry === undefined) throw new Error('当前 profile 缺少插件条目（entry），无法定位配置')
   // configEditor 仅用于一次性清理补丁里的旧版 Bot 字段，缺失时不影响运行（bots.json 已生效）。
-  const sessionController = ctx.get('sessionController')
-  const workspaceRegistry = ctx.get('workspaceRegistry')
-  const credentials = ctx.get('credentials')
-  if (credentials === undefined) console.warn('[feishu-bot] 未找到 credentials 服务：管理页配置的 App Secret 将无法保存')
+  // credentials / sessionController 在插件 apply 早期可能尚未就绪（profile 重启 / 热重载时序），
+  // 必须在使用时动态获取；未就绪时由 startRuntime 延迟重试，不能把「读不到凭据」当成「没有凭据」。
+  const getCredentials = () => ctx.get('credentials')
+  const getSessionController = () => ctx.get('sessionController')
 
   /** 每个凭据键的探测缓存：key = appId 或 'default'。 */
   let authCache = new Map()
@@ -302,9 +304,13 @@ export function apply(ctx, config) {
   mergeLegacyPatchBots()
   scheduleLegacyCleanup()
 
-  /** 读取已保存的 App Secret 记录，返回 { bots: { [botId]: { appId, appSecret } } }；兼容旧版单 Bot 记录。 */
+  /**
+   * 读取已保存的 App Secret 记录，返回 { bots: { [botId]: { appId, appSecret } } }；兼容旧版单 Bot 记录。
+   * unavailable=true 表示 credentials 服务尚未就绪或读取失败（≠ 没有配置凭据，调用方不得据此清理私有配置）。
+   */
   async function readSecrets() {
-    if (credentials === undefined) return { bots: {} }
+    const credentials = getCredentials()
+    if (credentials === undefined) return { bots: {}, unavailable: true }
     try {
       const record = await credentials.readRecord(SECRETS_RECORD_KEY)
       const payload = record?.kind === 'grant' && record.payload && typeof record.payload === 'object' && !Array.isArray(record.payload)
@@ -325,12 +331,14 @@ export function apply(ctx, config) {
       }
     } catch (error) {
       console.error('[feishu-bot] 读取凭据记录失败:', error)
+      return { bots: {}, unavailable: true }
     }
     return { bots: {} }
   }
 
   /** 在同一把锁下修改凭据记录（保持 bots 结构；旧记录先归一化）。 */
   async function mutateSecrets(mutate) {
+    const credentials = getCredentials()
     if (credentials === undefined) throw new Error('缺少 credentials 服务，无法保存 App Secret')
     await credentials.modifyRecord(SECRETS_RECORD_KEY, async (record) => {
       const payload = record?.kind === 'grant' && record.payload && typeof record.payload === 'object' && !Array.isArray(record.payload)
@@ -348,6 +356,7 @@ export function apply(ctx, config) {
 
   /** 删除整个凭据记录（全部 Bot 的 Secret 都已清除时调用）。 */
   async function clearSecretsRecord() {
+    const credentials = getCredentials()
     if (credentials === undefined) return
     if (typeof credentials.deleteRecord === 'function') {
       await credentials.deleteRecord(SECRETS_RECORD_KEY)
@@ -795,14 +804,41 @@ export function apply(ctx, config) {
   let runtime = null
   let disposed = false
   let startGen = 0
+  let retryTimer = null
+  let retryDelayMs = 300
+
+  /** 服务尚未就绪时延迟重试启动（避免重启瞬间拿不到 credentials/sessionController 而长期不工作）。 */
+  function scheduleRuntimeRetry(reason) {
+    if (disposed || retryTimer !== null) return
+    const delay = retryDelayMs
+    retryDelayMs = Math.min(retryDelayMs * 2, 5000)
+    console.warn(`[feishu-bot] ${reason}，${delay}ms 后重试启动长连接运行时`)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (!disposed) void startRuntime()
+    }, delay)
+    retryTimer.unref?.()
+  }
+
   async function startRuntime() {
+    if (disposed) return
     const gen = ++startGen
     try {
       const { createRuntime } = await import(`./runtime.js?v=${Date.now()}`)
       if (disposed || gen !== startGen) return
+      const sessionController = getSessionController()
+      if (sessionController === undefined) {
+        scheduleRuntimeRetry('缺少 sessionController 服务')
+        return
+      }
       const bots = store.read()
       const secrets = await readSecrets()
       if (disposed || gen !== startGen) return
+      const hasConfiguredAppId = bots.some((bot) => typeof bot.appId === 'string' && bot.appId !== '')
+      if (secrets.unavailable === true && hasConfiguredAppId) {
+        scheduleRuntimeRetry('凭据服务尚未就绪（保留私有 lark 配置，不建立长连接）')
+        return
+      }
       const larkCliPath = findLarkCliPath(patchConfig()?.larkCliPath)
       const configured = collectConfiguredApps(bots, secrets)
       // 共享私有 lark-cli HOME：有任一 Bot 配置了凭据时写入全部凭据；否则清理旧目录。
@@ -813,7 +849,13 @@ export function apply(ctx, config) {
         } catch (error) {
           console.error('[feishu-bot] 写入私有 lark-cli 配置失败:', error)
         }
-      } else if (Object.keys(secrets.bots).length === 0) {
+      } else if (
+        secrets.unavailable !== true
+        && !hasConfiguredAppId
+        && Object.keys(secrets.bots).length === 0
+      ) {
+        // 只有「确实没有任何 Bot 使用私有凭据」时才清理私有 HOME；
+        // 读取失败 / 服务未就绪 / 部分 Bot 缺 Secret 时保留现有配置，避免重启瞬间误删。
         removePrivateLarkHome()
       }
       // 组装每个 Bot 的凭据视图：appId 为空 = lark-cli 默认配置；secret 缺失 = 运行时标记错误。
@@ -838,6 +880,7 @@ export function apply(ctx, config) {
         sessionController,
         baseEnv: process.env,
       })
+      retryDelayMs = 300
     } catch (error) {
       console.error('[feishu-bot] 长连接运行时启动失败:', error)
     }
@@ -845,19 +888,24 @@ export function apply(ctx, config) {
 
   /** 原地重建长连接运行时；过期启动结果按代数丢弃，避免旧启动覆盖新运行时。 */
   function restartRuntime() {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
     runtime?.dispose()
     runtime = null
+    retryDelayMs = 300
     return startRuntime()
   }
 
   ctx.effect(() => {
-    if (sessionController === undefined) {
-      console.error('[feishu-bot] 缺少 sessionController 服务，长连接运行时未启动')
-      return
-    }
     void startRuntime()
     return () => {
       disposed = true
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+      }
       runtime?.dispose()
     }
   }, 'feishu-bot-manager: runtime')

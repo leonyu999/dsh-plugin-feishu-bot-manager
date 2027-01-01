@@ -412,6 +412,16 @@ window.__ModuleLoader__.load({
       'field.replyMode.text': '普通文本（一次性发送）',
       'field.replyMode.stream': '流式卡片（CardKit 逐段输出）',
       'field.replyMode.hint': '普通文本：收到时给提问消息加 Get 表情回应，本轮结束后整条发送；流式卡片：生成过程中持续更新同一张卡片，需要飞书应用具备 cardkit:card:write 权限；卡片创建或更新失败时自动回退为普通文本并改用表情回应。',
+      'field.group.trigger': '群聊回复触发方式',
+      'field.group.trigger.mention': '仅 @ 我时回复（推荐）',
+      'field.group.trigger.all': '回复群内所有消息',
+      'field.group.trigger.off': '不回复群聊（仅私聊）',
+      'field.group.trigger.hint': '仅 @ 我：群聊里只有 @ 当前 Bot 的消息才交给它回答（仍是按飞书应用权限实际推送过来的消息）；回复所有消息：只要能收到群消息就每条都回，需要应用开通群全量消息权限，且容易刷屏；不回复群聊：忽略所有群消息，只保留私聊。',
+      'field.group.discussion': '群讨论角色',
+      'field.group.discussion.off': '不参与群讨论',
+      'field.group.discussion.participant': '参与讨论',
+      'field.group.discussion.host': '主持讨论（可发起并总结）',
+      'field.group.discussion.hint': '群讨论由插件协调器统一编排：用户在群里 @ 一位「主持讨论」的 Bot 并发送「/讨论 <议题>」后，主持人开场、群内已开启讨论角色的成员依次发言（每条消息自动 @ 下一位），最后由主持人总结并 @ 发起人。需要各 Bot 都在群内；参与者默认取群内已开启讨论角色的成员（最多 3 人），在 /讨论 消息里 @ 指定成员时以指定为准（最多 6 人）。不依赖其他 Bot 开通互相 @ 的事件权限；参与 Bot 需要具备在群内发送消息的权限，主持 Bot 还需要读取群成员列表的权限。',
       'field.output': '多模态输出',
       'field.output.enabled': '启用文件与语音输出',
       'field.output.fileTypes': '允许发送的文件类型（逗号分隔）',
@@ -498,6 +508,16 @@ window.__ModuleLoader__.load({
       'field.replyMode.text': 'Plain text (one-shot)',
       'field.replyMode.stream': 'Streaming card (CardKit progressive output)',
       'field.replyMode.hint': 'Plain text adds a Get reaction to your question, then sends the full reply once the turn ends. Streaming card keeps updating one card as the answer is generated; it requires the Feishu app to have the cardkit:card:write permission and falls back to plain text (with the Get reaction) if card creation or updates fail.',
+      'field.group.trigger': 'Group reply trigger',
+      'field.group.trigger.mention': 'Only when mentioned (recommended)',
+      'field.group.trigger.all': 'Reply to every group message',
+      'field.group.trigger.off': 'No group replies (direct messages only)',
+      'field.group.trigger.hint': 'Only when mentioned: in groups, only messages that @ this bot are handed to it (still limited to messages Feishu actually pushes); reply to every message: reply to every group message received, requires full group message permission and can flood the chat; no group replies: ignore all group messages and keep direct messages only.',
+      'field.group.discussion': 'Group discussion role',
+      'field.group.discussion.off': 'Not participating',
+      'field.group.discussion.participant': 'Participant',
+      'field.group.discussion.host': 'Host (can start and summarize)',
+      'field.group.discussion.hint': 'Group discussions are orchestrated by the plugin: after a user @s a Host bot with "/讨论 <topic>", the host opens, participating bots speak in turn (each message @s the next member), and the host summarizes and @s the requester. All bots must be in the group. Participants default to group bots with a discussion role (up to 3), or the bots explicitly @ed in the /讨论 message (up to 6). This does not rely on bots receiving other bots\' mentions; participants need permission to send messages in the group, and the host also needs to read the group member list.',
       'field.output': 'Multimodal output',
       'field.output.enabled': 'Enable file and voice output',
       'field.output.fileTypes': 'Allowed file types (comma-separated)',
@@ -735,6 +755,7 @@ window.__ModuleLoader__.load({
       const model = bot?.model && typeof bot.model === 'object' && bot.model.model
         ? `${bot.model.provider ?? ''}/${bot.model.model}`
         : '';
+      const group = bot?.group && typeof bot.group === 'object' ? bot.group : {};
       return {
         id: bot?.id,
         name: bot?.name ?? '',
@@ -745,6 +766,8 @@ window.__ModuleLoader__.load({
         clearSecret: false,
         prompt: bot?.prompt ?? '',
         replyMode: bot?.replyMode === 'stream' ? 'stream' : 'text',
+        groupTrigger: group.trigger === 'all' || group.trigger === 'off' ? group.trigger : 'mention',
+        groupDiscussion: group.discussion === 'participant' || group.discussion === 'host' ? group.discussion : 'off',
         model,
         workspace: bot?.workspace ?? '',
         skills: Array.isArray(bot?.skills) ? bot.skills : [],
@@ -771,6 +794,10 @@ window.__ModuleLoader__.load({
         enabled: draft.enabled !== false,
         prompt: draft.prompt,
         replyMode: draft.replyMode === 'stream' ? 'stream' : 'text',
+        group: {
+          trigger: draft.groupTrigger === 'all' || draft.groupTrigger === 'off' ? draft.groupTrigger : 'mention',
+          discussion: draft.groupDiscussion === 'participant' || draft.groupDiscussion === 'host' ? draft.groupDiscussion : 'off',
+        },
         model: draft.model ? { provider: draft.model.slice(0, slash), model: draft.model.slice(slash + 1) } : null,
         workspace: draft.workspace,
         skills: draft.skills,
@@ -996,6 +1023,24 @@ window.__ModuleLoader__.load({
               h('option', { key: 'stream', value: 'stream' }, t('field.replyMode.stream')),
             ]),
             h('span', { className: 'fbm-hint' }, t('field.replyMode.hint')),
+          ]),
+          h('div', { className: 'fbm-field', key: 'f-group-trigger' }, [
+            h('span', { className: 'fbm-label' }, t('field.group.trigger')),
+            h('select', { className: 'fbm-select', value: draft.groupTrigger ?? 'mention', onChange: (e) => set({ groupTrigger: e.target.value }) }, [
+              h('option', { key: 'mention', value: 'mention' }, t('field.group.trigger.mention')),
+              h('option', { key: 'all', value: 'all' }, t('field.group.trigger.all')),
+              h('option', { key: 'off', value: 'off' }, t('field.group.trigger.off')),
+            ]),
+            h('span', { className: 'fbm-hint' }, t('field.group.trigger.hint')),
+          ]),
+          h('div', { className: 'fbm-field', key: 'f-group-discussion' }, [
+            h('span', { className: 'fbm-label' }, t('field.group.discussion')),
+            h('select', { className: 'fbm-select', value: draft.groupDiscussion ?? 'off', onChange: (e) => set({ groupDiscussion: e.target.value }) }, [
+              h('option', { key: 'off', value: 'off' }, t('field.group.discussion.off')),
+              h('option', { key: 'participant', value: 'participant' }, t('field.group.discussion.participant')),
+              h('option', { key: 'host', value: 'host' }, t('field.group.discussion.host')),
+            ]),
+            h('span', { className: 'fbm-hint' }, t('field.group.discussion.hint')),
           ]),
           h('div', { className: 'fbm-field fbm-field-wide', key: 'f-output' }, [
             h('span', { className: 'fbm-label', key: 'label' }, t('field.output')),

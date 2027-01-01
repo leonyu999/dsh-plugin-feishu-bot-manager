@@ -29,6 +29,7 @@
     "index.js",
     "bot-store.js",
     "runtime.js",
+    "discussion.js",
     "outputs.js",
     "credentials.js",
     "client.js",

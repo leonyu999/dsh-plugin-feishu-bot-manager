@@ -9,7 +9,7 @@ node_modules/
 *.key
 
 # 运行时状态（含真实 chat ID / 会话映射），禁止提交
-runtime-state.json
+runtime-state.json*
 
 # OS / build artifacts
 .DS_Store

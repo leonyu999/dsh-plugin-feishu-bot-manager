@@ -135,7 +135,15 @@ test('normalizeIncomingEvent 过滤非目标事件并抽取字段', () => {
     messageType: 'text',
     chatType: '',
     senderId: '',
+    mentions: [],
   })
+  assert.deepEqual(
+    normalizeIncomingEvent({
+      ...base,
+      mentions: [{ id: 'ou_1', name: 'AI专家', key: '@_user_1', extra: '忽略' }],
+    }).mentions,
+    [{ id: 'ou_1', name: 'AI专家', key: '@_user_1' }],
+  )
   assert.equal(normalizeIncomingEvent({ ...base, sender_type: 'bot' }), null)
   assert.equal(normalizeIncomingEvent({ ...base, type: 'im.message.reaction.created_v1' }), null)
   assert.equal(normalizeIncomingEvent({ ...base, chat_id: '' }), null)

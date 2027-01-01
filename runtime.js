@@ -38,6 +38,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import * as outputs from './outputs.js'
+import * as discussion from './discussion.js'
 
 /** 与运行时同目录的状态文件；环境变量 FEISHU_BOT_STATE_FILE 可覆盖（供测试使用）。 */
 const STATE_FILE = process.env.FEISHU_BOT_STATE_FILE || path.join(path.dirname(fileURLToPath(import.meta.url)), 'runtime-state.json')
@@ -60,6 +61,13 @@ const RESTART_BASE_MS = 3000
 const RESTART_MAX_MS = 30_000
 /** 飞书文本回复的内容上限（字节）；超过则截断。 */
 const REPLY_MAX_BYTES = 20_000
+/** 群讨论：单次发言生成超时、整场讨论超时、成员发言与主持人总结的字数上限。 */
+const DISCUSSION_TURN_TIMEOUT_MS = 120_000
+const DISCUSSION_TOTAL_TIMEOUT_MS = 10 * 60_000
+const DISCUSSION_SPEECH_MAX_CHARS = 900
+const DISCUSSION_SUMMARY_MAX_CHARS = 1400
+/** 查询群成员列表的超时（毫秒）。 */
+const MEMBERS_TIMEOUT_MS = 30_000
 /** 进程内消息去重集合上限。 */
 const SEEN_LIMIT = 2000
 /** /new 命令：创建新的 DSH 会话。 */
@@ -327,6 +335,11 @@ function normalizeIncomingEvent(evt) {
   const chatId = asText(evt.chat_id).trim()
   const messageId = asText(evt.message_id ?? evt.id ?? evt.event_id).trim()
   if (chatId === '' || messageId === '') return null
+  const mentions = Array.isArray(evt.mentions)
+    ? evt.mentions
+      .filter((item) => item !== null && typeof item === 'object')
+      .map((item) => ({ id: asText(item.id), name: asText(item.name), key: asText(item.key) }))
+    : []
   return {
     chatId,
     messageId,
@@ -334,6 +347,7 @@ function normalizeIncomingEvent(evt) {
     messageType: asText(evt.message_type) || 'text',
     chatType: asText(evt.chat_type),
     senderId: asText(evt.sender_id),
+    mentions,
   }
 }
 
@@ -366,6 +380,12 @@ export function createRuntime({ ctx, bots, secrets, larkCliPath, larkHome, sessi
   const states = new Map()
   const clients = []
   let disposed = false
+  /** 群协作成员表与进行中的群讨论（同一插件实例内所有 Bot 共享）。 */
+  const team = {
+    clients: new Map(),
+    discussions: new Map(),
+    disposed: false,
+  }
   const home = typeof larkHome === 'string' ? larkHome : ''
   const list = (Array.isArray(bots) ? bots : [])
     .filter((bot) => bot !== null && typeof bot === 'object' && typeof bot.id === 'string' && bot.id !== '')
@@ -397,6 +417,7 @@ export function createRuntime({ ctx, bots, secrets, larkCliPath, larkHome, sessi
       states,
       state,
       persist,
+      team,
     }))
   }
 
@@ -405,6 +426,12 @@ export function createRuntime({ ctx, bots, secrets, larkCliPath, larkHome, sessi
     ready: Promise.all(clients.map((client) => client.ready)),
     dispose() {
       disposed = true
+      team.disposed = true
+      for (const record of team.discussions.values()) {
+        try { record.controller?.abort?.(new Error('插件停止，运行时关闭')) } catch {}
+      }
+      team.discussions.clear()
+      team.clients.clear()
       for (const client of clients) {
         try { client.dispose() } catch (error) {
           console.error('[feishu-bot] 停止事件消费进程失败:', errorMessage(error))
@@ -418,7 +445,7 @@ export function createRuntime({ ctx, bots, secrets, larkCliPath, larkHome, sessi
 }
 
 /** 启动一个 Bot 的长连接运行时，返回 { ready, dispose }。 */
-function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionController, agents, baseEnv, states, state, persist }) {
+function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionController, agents, baseEnv, states, state, persist, team }) {
   const botName = typeof bot.name === 'string' && bot.name.trim() !== '' ? bot.name.trim() : bot.id
   const setState = (patch) => states.set(bot.id, { ...states.get(bot.id), ...patch })
   const hasCredentials = secret !== null && typeof secret === 'object'
@@ -463,6 +490,7 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
   const botConfig = {
     prompt: typeof bot.prompt === 'string' ? bot.prompt : '',
     replyMode: bot.replyMode === 'stream' ? 'stream' : 'text',
+    group: discussion.normalizeGroupConfig(bot.group),
     model: bot.model && typeof bot.model === 'object'
       && typeof bot.model.provider === 'string' && typeof bot.model.model === 'string'
       ? { provider: bot.model.provider, model: bot.model.model }
@@ -611,6 +639,112 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
       })
       child.stdin.end(body === undefined ? '' : JSON.stringify(body))
     })
+  }
+
+  /** 机器人自身 open_id 与飞书应用显示名（群聊 @ 判断与讨论 @ 用）；失败时下次再试。 */
+  let selfOpenId = ''
+  let selfIdentityName = ''
+  let selfIdentityPromise = null
+  async function ensureSelfIdentity() {
+    if (selfOpenId !== '') return
+    if (selfIdentityPromise === null) {
+      selfIdentityPromise = (async () => {
+        try {
+          const info = await larkApi('GET', '/open-apis/bot/v3/info')
+          const id = asText(info?.open_id).trim()
+          if (id !== '') selfOpenId = id
+          const name = asText(info?.app_name).trim()
+          if (name !== '') selfIdentityName = name
+        } catch (error) {
+          console.warn(`[feishu-bot] 「${botName}」读取机器人自身信息失败（群聊 @ 判断将退化为按显示名匹配）:`, errorMessage(error))
+        }
+      })()
+    }
+    await selfIdentityPromise
+    if (selfOpenId === '') selfIdentityPromise = null
+  }
+
+  /** 查询群成员（lark-cli 快捷命令；返回 { users, bots }，bots[].app_id / member_id / name）。 */
+  function listChatMembers(chatId) {
+    return new Promise((resolve, reject) => {
+      const args = cliArgs(['im', '+chat-members-list', '--chat-id', chatId, '--as', 'bot', '--format', 'json', '--page-all'])
+      let child
+      try {
+        child = spawn(larkCliPath, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...childEnv } })
+      } catch (error) {
+        reject(error)
+        return
+      }
+      let stdout = ''
+      let stderr = ''
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch {}
+        reject(new Error('读取群成员超时'))
+      }, MEMBERS_TIMEOUT_MS)
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => { stdout += chunk })
+      child.stderr.on('data', (chunk) => { stderr += chunk })
+      child.on('error', (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+      child.on('exit', (code) => {
+        clearTimeout(timer)
+        const text = stdout.trim()
+        let parsed = null
+        try {
+          parsed = text === '' ? null : JSON.parse(text)
+        } catch {
+          const start = text.indexOf('{')
+          const end = text.lastIndexOf('}')
+          if (start >= 0 && end > start) {
+            try { parsed = JSON.parse(text.slice(start, end + 1)) } catch {}
+          }
+        }
+        if (code === 0 && parsed !== null && parsed.ok !== false) {
+          resolve(parsed.data ?? {})
+          return
+        }
+        const reason = parsed?.error?.message ?? parsed?.msg ?? ((stderr || stdout).trim().slice(0, 300))
+        reject(new Error(`读取群成员失败（退出码 ${code}）：${reason === '' ? '未知错误' : reason}`))
+      })
+    })
+  }
+
+  /**
+   * 为群讨论生成一段发言：复用该 Bot 在本群的 DSH 会话、按协调器给的提示词生成，
+   * 不发送普通回复（发什么、@ 谁由协调器统一决定）。
+   */
+  async function generateDiscussionSpeech({ chatId, topic, promptText, signal }) {
+    const chatKey = chatKeyOf(chatId)
+    const pseudo = {
+      chatId,
+      messageId: `discussion:${Date.now()}`,
+      text: topic,
+      messageType: 'text',
+      chatType: 'group',
+      senderId: '',
+      mentions: [],
+    }
+    const ensured = await ensureSession(chatKey, pseudo, signal)
+    const request = {
+      requestId: newRequestId(),
+      sessionId: ensured.sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: promptText }],
+    }
+    const waitRequest = {
+      sessionId: ensured.sessionId,
+      timeoutMs: DISCUSSION_TURN_TIMEOUT_MS,
+      ...(typeof ensured.cursor === 'number' ? { afterSeq: ensured.cursor } : {}),
+    }
+    await sessionController.prompt(request, signal)
+    const result = await sessionController.wait(waitRequest, signal)
+    if (signal?.aborted) throw new Error('群讨论已停止')
+    if (result.reason === 'idle') return extractAssistantText(result.output?.records) ?? ''
+    if (result.reason === 'input-required') throw new Error('会话正在等待 DSH 网页上的输入')
+    throw new Error(`生成超时（${Math.round(DISCUSSION_TURN_TIMEOUT_MS / 1000)} 秒）`)
   }
 
   /** 给用户的提问消息添加 Get 表情回应（处理中提示）；失败只告警，不阻断回复。 */
@@ -1521,6 +1655,17 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     }
     const chatKey = chatKeyOf(incoming.chatId)
     const candidate = commandCandidateOf(incoming.text)
+    const discussionCommand = discussion.parseDiscussionCommand(candidate)
+    if (discussionCommand !== null) {
+      if (incoming.chatType !== 'group') {
+        void sendTextSafe(incoming.chatId, '多 Bot 群讨论只能在群聊中使用；私聊请直接提问。')
+        return
+      }
+      void handleDiscussionCommand(team, bot.id, incoming, discussionCommand).catch((error) => {
+        console.warn('[feishu-bot] 处理 /讨论 命令失败:', errorMessage(error))
+      })
+      return
+    }
     if (candidate !== '' && COMMAND_NEW.test(candidate)) {
       void enqueue(chatKey, () => handleNew(incoming, chatKey))
       return
@@ -1542,6 +1687,22 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     }
     const incoming = normalizeIncomingEvent(parsed)
     if (incoming === null) return
+    void routeIncoming(incoming).catch((error) => {
+      console.error('[feishu-bot] 事件路由异常:', error)
+    })
+  }
+
+  /** 群聊触发判定：按 group.trigger 过滤 @ 规则，通过后交给 handleIncoming。 */
+  async function routeIncoming(incoming) {
+    if (incoming.chatType === 'group' && botConfig.group.trigger === 'mention') await ensureSelfIdentity()
+    if (disposed) return
+    if (!discussion.shouldRespondToIncoming({
+      chatType: incoming.chatType,
+      trigger: botConfig.group.trigger,
+      mentions: incoming.mentions,
+      selfOpenId,
+      selfName: selfIdentityName || botName,
+    })) return
     handleIncoming(incoming)
   }
 
@@ -1712,6 +1873,20 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     }
   }
 
+  /** 登记到共享群协作成员表：协调器通过它调用本 Bot 生成发言、发送消息与查群成员。 */
+  const teamMember = {
+    id: bot.id,
+    name: botName,
+    appId: asText(bot.appId).trim(),
+    group: botConfig.group,
+    selfOpenId: () => selfOpenId,
+    selfName: () => selfIdentityName || botName,
+    send: (chatId, text) => sendText(chatId, text),
+    generate: generateDiscussionSpeech,
+    members: listChatMembers,
+  }
+  if (team !== undefined && team !== null) team.clients.set(bot.id, teamMember)
+
   const init = (async () => {
     if (disposed) return
     if (typeof larkCliPath !== 'string' || larkCliPath === '') return
@@ -1726,6 +1901,7 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     ready: init,
     dispose() {
       disposed = true
+      if (team !== undefined && team !== null && team.clients.get(bot.id) === teamMember) team.clients.delete(bot.id)
       if (restartTimer !== null) {
         clearTimeout(restartTimer)
         restartTimer = null
@@ -1747,6 +1923,222 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
   }
 }
 
+/**
+ * 处理 /讨论 命令（由收到命令的 Bot 调用）：
+ * - help：返回用法；stop：中止本群当前讨论；start：仅「主持讨论」角色的 Bot 可发起。
+ * 群成员从发起 Bot 的 lark-cli 身份查询，用来拿各 Bot 的 open_id / 显示名；
+ * 进而选出参与者，公告议题并在后台按「主持人开场 → 成员发言 → 主持人总结」依次执行。
+ */
+async function handleDiscussionCommand(team, hostId, incoming, command) {
+  const host = team.clients.get(hostId)
+  if (host === undefined || team.disposed) return
+  const chatId = incoming.chatId
+  if (command.type === 'help') {
+    await host.send(chatId, '群讨论用法：@ 一位设为「主持讨论」的 Bot 并发送「/讨论 <议题>」，例如「/讨论 理想汽车值不值得投资」。可在同一条消息里 @ 其他成员指定参与者；发送「/讨论 停止」可中止当前讨论。')
+    return
+  }
+  if (command.type === 'stop') {
+    const active = team.discussions.get(chatId)
+    if (active === undefined) {
+      await host.send(chatId, '当前没有进行中的群讨论。')
+      return
+    }
+    team.discussions.delete(chatId)
+    try { active.controller?.abort(new Error('用户停止群讨论')) } catch {}
+    await host.send(chatId, `已停止群讨论：${active.topic}`)
+    return
+  }
+  if (host.group.discussion !== 'host') {
+    // 用户在一句话里同时 @ 了主持人和参与者时，被 @ 的参与者也会收到同一条 /讨论 事件：
+    // 检测到消息里还 @ 了其他成员就静默让位给主持人，避免每个参与者都回一条“不是主持人”的提示。
+    const selfId = asText(host.selfOpenId?.()).trim()
+    const selfName = asText(host.selfName?.()).trim()
+    const others = (Array.isArray(incoming.mentions) ? incoming.mentions : []).filter((item) => {
+      const id = asText(item?.id).trim()
+      const name = asText(item?.name).trim()
+      if (selfId !== '' && id === selfId) return false
+      if (selfId === '' && selfName !== '' && name === selfName) return false
+      return id !== '' || name !== ''
+    })
+    if (others.length > 0) return
+    await host.send(chatId, '当前 Bot 的群讨论角色不是「主持讨论」，无法发起群讨论。请在 DSH「飞书 Bot」管理页把该 Bot 的群讨论角色设为“主持讨论”，或 @ 一位主持人 Bot。')
+    return
+  }
+  const existing = team.discussions.get(chatId)
+  if (existing !== undefined) {
+    await host.send(chatId, `本群已有进行中的讨论：${existing.topic}。如需重新开始，请先发送「/讨论 停止」。`)
+    return
+  }
+  const record = {
+    topic: command.topic,
+    hostId,
+    hostName: host.name,
+    hostOpenId: '',
+    participants: [],
+    requester: { openId: incoming.senderId, name: '发起人' },
+    transcript: [],
+    controller: new AbortController(),
+    startedAt: Date.now(),
+  }
+  // 先占位，防止两次 /讨论 并发；查成员期间收到 /讨论 停止 会把它删除并中止。
+  team.discussions.set(chatId, record)
+  let members
+  try {
+    members = await host.members(chatId)
+  } catch (error) {
+    if (team.discussions.get(chatId) === record) team.discussions.delete(chatId)
+    try {
+      await host.send(chatId, `读取群成员失败，无法发起群讨论：${errorMessage(error)}`)
+    } catch {}
+    return
+  }
+  if (team.disposed || team.discussions.get(chatId) !== record) return
+  const users = Array.isArray(members?.users) ? members.users : []
+  const bots = Array.isArray(members?.bots) ? members.bots : []
+  const requesterName = users.find((item) => asText(item?.member_id) === asText(incoming.senderId))?.name
+  record.requester.name = asText(requesterName).trim() || '发起人'
+  const botMembers = bots
+    .map((item) => ({
+      appId: asText(item?.app_id).trim(),
+      openId: asText(item?.member_id).trim(),
+      name: asText(item?.name).trim(),
+    }))
+    .filter((item) => item.openId !== '')
+  const hostOwnId = asText(host.selfOpenId?.()).trim()
+  let hostMember = hostOwnId !== '' ? botMembers.find((item) => item.openId === hostOwnId) : undefined
+  if (hostMember === undefined && host.appId !== '') hostMember = botMembers.find((item) => item.appId === host.appId)
+  record.hostOpenId = hostMember?.openId ?? hostOwnId
+  if (hostMember !== undefined && hostMember.name !== '') record.hostName = hostMember.name
+
+  const mentionedIds = new Set((Array.isArray(incoming.mentions) ? incoming.mentions : []).map((item) => asText(item?.id).trim()))
+  const candidates = []
+  for (const client of team.clients.values()) {
+    if (client.group.discussion === 'off') continue
+    const ownId = asText(client.selfOpenId?.()).trim()
+    let member = ownId !== '' ? botMembers.find((item) => item.openId === ownId) : undefined
+    if (member === undefined && client.appId !== '') member = botMembers.find((item) => item.appId === client.appId)
+    if (member === undefined) continue
+    candidates.push({
+      id: client.id,
+      name: member.name || client.name,
+      openId: member.openId,
+      discussion: client.group.discussion,
+      mentioned: mentionedIds.has(member.openId),
+    })
+  }
+  const selected = discussion.selectDiscussionParticipants({ hostId, candidates })
+  if (selected.length === 0) {
+    team.discussions.delete(chatId)
+    try {
+      await host.send(chatId, '没有可参与讨论的成员：请先在管理页把群内至少一个 Bot 的群讨论角色设为「参与讨论」或「主持讨论」，或在本条消息里 @ 想邀请的 Bot。')
+    } catch {}
+    return
+  }
+  record.participants = selected.map((item) => ({ id: item.id, name: item.name, openId: item.openId }))
+  record.controller.signal.addEventListener('abort', () => {
+    if (team.discussions.get(chatId) === record) team.discussions.delete(chatId)
+  }, { once: true })
+  try {
+    await host.send(chatId, `📣 群讨论开始\n议题：${record.topic}\n主持：${record.hostName}\n参与：${record.participants.map((item) => item.name).join('、')}\n流程：主持人开场 → 每位成员发言 → 主持人总结；发送「/讨论 停止」可中止。`)
+  } catch (error) {
+    console.warn('[feishu-bot] 发送群讨论公告失败（继续讨论）:', errorMessage(error))
+  }
+  void runDiscussion(team, chatId, record).catch((error) => {
+    console.error('[feishu-bot] 群讨论执行异常:', error)
+    if (team.discussions.get(chatId) === record) team.discussions.delete(chatId)
+  })
+}
+
+/** 后台执行一场群讨论：主持人开场 → 各参与者依次发言（@ 下一位）→ 主持人总结（@ 发起人）。 */
+async function runDiscussion(team, chatId, record) {
+  const host = team.clients.get(record.hostId)
+  const steps = [
+    { phase: 'opening', botId: record.hostId, name: record.hostName, participantIndex: -1 },
+    ...record.participants.map((participant, participantIndex) => ({
+      phase: 'statement', botId: participant.id, name: participant.name, participantIndex,
+    })),
+    { phase: 'summary', botId: record.hostId, name: record.hostName, participantIndex: -1 },
+  ]
+  const signal = record.controller.signal
+  const totalTimer = setTimeout(() => {
+    try { record.controller.abort(new Error('群讨论超时')) } catch {}
+  }, DISCUSSION_TOTAL_TIMEOUT_MS)
+  totalTimer.unref?.()
+  const failures = []
+  try {
+    for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
+      if (signal.aborted || team.disposed) break
+      const step = steps[stepIndex]
+      const speaker = team.clients.get(step.botId)
+      if (speaker === undefined) {
+        failures.push(`${step.name}：不可用`)
+        continue
+      }
+      const maxChars = step.phase === 'summary' ? DISCUSSION_SUMMARY_MAX_CHARS : DISCUSSION_SPEECH_MAX_CHARS
+      const prompt = discussion.buildDiscussionPrompt({
+        phase: step.phase,
+        topic: record.topic,
+        botName: step.name,
+        hostName: record.hostName,
+        participants: record.participants.map((item) => item.name),
+        transcript: record.transcript,
+        position: stepIndex + 1,
+        total: steps.length,
+        maxChars,
+      })
+      let raw
+      try {
+        raw = await speaker.generate({ chatId, topic: record.topic, promptText: prompt, signal })
+      } catch (error) {
+        if (signal.aborted) break
+        const message = errorMessage(error)
+        failures.push(`${step.name}：${message}`)
+        console.warn(`[feishu-bot] 群讨论「${record.topic}」中「${step.name}」生成发言失败:`, message)
+        continue
+      }
+      if (signal.aborted) break
+      const text = discussion.sanitizeDiscussionSpeech(raw, maxChars)
+      if (text === '') {
+        failures.push(`${step.name}：没有生成有效发言`)
+        continue
+      }
+      let at = ''
+      if (step.phase === 'opening') {
+        const first = record.participants[0]
+        at = discussion.renderAt(first?.openId, first?.name)
+      } else if (step.phase === 'statement') {
+        const next = record.participants[step.participantIndex + 1]
+        at = next !== undefined
+          ? discussion.renderAt(next.openId, next.name)
+          : discussion.renderAt(record.hostOpenId, record.hostName)
+      } else {
+        at = discussion.renderAt(record.requester.openId, record.requester.name)
+      }
+      try {
+        await speaker.send(chatId, at === '' ? text : `${at} ${text}`)
+      } catch (error) {
+        if (signal.aborted) break
+        const message = errorMessage(error)
+        failures.push(`${step.name}：发送失败（${message}）`)
+        console.warn(`[feishu-bot] 群讨论「${record.topic}」中「${step.name}」发送发言失败:`, message)
+      }
+      record.transcript.push({ name: step.name, text })
+    }
+    if (!signal.aborted && !team.disposed && failures.length > 0 && host !== undefined) {
+      const note = record.transcript.length === 0
+        ? `群讨论未能完成：${failures.slice(0, 3).join('；')}`
+        : `（本次讨论有 ${failures.length} 处未完成：${failures.slice(0, 3).join('；')}）`
+      try {
+        await host.send(chatId, note)
+      } catch (error) {
+        console.warn('[feishu-bot] 发送群讨论失败提示失败:', errorMessage(error))
+      }
+    }
+  } finally {
+    clearTimeout(totalTimer)
+    if (team.discussions.get(chatId) === record) team.discussions.delete(chatId)
+  }
+}
 
 /** 供单元测试使用的内部纯函数（不属于运行时契约）。 */
 export const __internals = {
