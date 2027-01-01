@@ -22,7 +22,8 @@
  *   人设（config.prompt）注册为 Agent 作用域的系统提示词段落（不作为对话消息进入历史）。
  *   已有会话（含进程重启后的冷会话）每次收消息前都会恢复 Agent 并确认人设段落。
  * - 「/new」命令（含 /reset、/新会话 别名）：取消该聊天进行中的轮次、丢弃旧会话映射，
- *   创建一个全新的 DSH 会话并回复确认。
+ *   并回复确认；不预建空会话，等下一条真实消息到来时才创建全新 DSH 会话，
+ *   避免占位的空会话被 DSH Web 端「新会话」复用而串用 Bot 标题与人设。
  * - 回复输出方式由 config.replyMode 控制：
  *   - text（默认）：收到消息时给提问消息加 Get 表情回应，最终回答整条发回原飞书会话；
  *   - stream：创建 CardKit 流式卡片并订阅 DSH assistant-stream 的 text-delta，
@@ -147,7 +148,7 @@ function contentTitle(text) {
   return String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 60)
 }
 
-/** /new 建出的空会话、或首条消息为空时的占位标题。 */
+/** 会话首条消息无正文时的占位标题（也用于识别旧版 /new 预建的空会话标题）。 */
 function placeholderTitle() {
   const time = new Date().toTimeString().slice(0, 5)
   return `新会话 ${time}`
@@ -520,7 +521,7 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
   /**
    * 计算已有会话需要的标题；无需更新时返回 null。
    * - 历史标题补上 `[Bot名] ` 前缀（Bot 改名时换成新前缀）；
-   * - `/new` 占位标题（新会话 HH:MM）替换为该聊天收到的首条消息内容。
+   * - 旧版 `/new` 占位标题（新会话 HH:MM）替换为该聊天收到的首条消息内容。
    */
   function wantedTitleFor(entry, preview) {
     const current = typeof entry?.title === 'string' ? entry.title : ''
@@ -1033,7 +1034,7 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
     return { sessionId: created.sessionId, entry: fresh, isNew: true, cursor }
   }
 
-  /** /new：取消进行中的轮次、丢弃旧会话映射，立即创建全新会话并确认。 */
+  /** /new：取消进行中的轮次、丢弃旧会话映射并确认；空会话推迟到首条真实消息再创建。 */
   async function handleNew(incoming, chatKey) {
     const old = botState.chats[chatKey]
     if (old?.sessionId) {
@@ -1042,28 +1043,10 @@ function startBotClient({ ctx, bot, secret, larkCliPath, larkHome, sessionContro
         console.warn('[feishu-bot] 取消旧会话轮次失败（忽略）:', errorMessage(error))
       }
       delete botState.chats[chatKey]
-    }
-    try {
-      const created = await sessionController.create(botConfig.workspace ? { workspaceId: botConfig.workspace } : {})
-      const entry = {
-        sessionId: created.sessionId,
-        title: prefixedTitle(botName, placeholderTitle()),
-        titleBotName: botName,
-        createdAt: Date.now(),
-        prefsApplied: false,
-      }
-      botState.chats[chatKey] = entry
       persist()
-      await applyBotPreferences(created.sessionId)
-      entry.prefsApplied = true
-      persist()
-      await renameSession(entry, entry.title)
-      console.log(`[feishu-bot] /new 已创建新会话 ${created.sessionId}（${entry.title}）`)
-      await sendTextSafe(incoming.chatId, '已开启新会话。发送任意消息即可开始新的对话。')
-    } catch (error) {
-      console.error('[feishu-bot] /new 创建新会话失败:', error)
-      await sendTextSafe(incoming.chatId, `开启新会话失败：${errorMessage(error)}`)
     }
+    console.log(`[feishu-bot] /new 已重置聊天 ${chatKey} 的会话映射，等待首条消息再创建新会话`)
+    await sendTextSafe(incoming.chatId, '已开启新会话。发送任意消息即可开始新的对话。')
   }
 
   /** 媒体文件名：去掉路径分隔符与控制字符，避免 lark-cli 解析相对路径时出错。 */

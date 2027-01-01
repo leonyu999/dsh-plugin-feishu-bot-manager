@@ -617,7 +617,7 @@ test('createRuntime：启动时给历史会话标题补 Bot 名称前缀，并�
   }
 })
 
-test('createRuntime：/new 生成带 Bot 前缀的占位标题，首条消息后保留前缀', async () => {
+test('createRuntime：/new 不预建空会话，首条消息到达时才创建会话并用消息内容命名', async () => {
   const dir = fs.mkdtempSync(path.join(tmpDir, 'new-title-'))
   const logFile = path.join(dir, 'calls.log')
   const fakeCli = path.join(dir, 'fake-lark-cli.mjs')
@@ -685,11 +685,17 @@ test('createRuntime：/new 生成带 Bot 前缀的占位标题，首条消息后
     while (prompts.length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25))
     assert.equal(prompts.length, 1)
     assert.equal(prompts[0].content[0].text, '第一条消息')
-    assert.equal(renamed.length, 2)
-    assert.match(renamed[0].title, /^\[测试 Bot\] 新会话 \d{2}:\d{2}$/)
-    assert.equal(renamed[1].title, '[测试 Bot] 第一条消息')
+    // /new 不应调用 create 预建空会话，否则该空会话会被 DSH Web 端「新会话」复用而串用人设。
+    assert.equal(sessionSeq, 1, '/new 不应预建会话，仅在首条真实消息到达时创建一次')
+    assert.equal(renamed.length, 1, '只应设置一次标题（首条消息内容），不出现占位标题')
+    assert.equal(renamed[0].title, '[测试 Bot] 第一条消息')
     const sends = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean)
       .map((line) => JSON.parse(line)).filter((entry) => entry.kind === 'send')
+    assert.equal(
+      sends.some((entry) => entry.body.includes('已开启新会话。发送任意消息即可开始新的对话。')),
+      true,
+      '/new 应回复确认',
+    )
     assert.equal(sends.some((entry) => entry.body.includes('开启新会话失败')), false, '/new 不应报错')
   } finally {
     runtime.dispose()
