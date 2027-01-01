@@ -575,7 +575,9 @@ window.__ModuleLoader__.load({
     /* ---------- 样式 ---------- */
     const CSS = `
 .fbm-page{flex:auto;min-height:0;height:100%;box-sizing:border-box;overflow-y:auto;padding:28px 36px 48px;display:flex;flex-direction:column;gap:16px}
-.fbm-head{display:flex;flex-direction:column;gap:4px}
+.fbm-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.fbm-head-main{display:flex;flex-direction:column;gap:4px;min-width:0}
+.fbm-head-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .fbm-title{font-size:20px;font-weight:600;color:var(--dsw-alias-label-primary);margin:0}
 .fbm-subtitle{font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);max-width:640px;margin:0}
 .fbm-card{display:flex;flex-direction:column;gap:10px;background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:16px 20px}
@@ -611,7 +613,7 @@ window.__ModuleLoader__.load({
 .fbm-button-primary:hover{background:var(--dsw-alias-button-primary-hover,var(--dsw-alias-button-primary-fill,var(--dsw-alias-brand-primary)));opacity:1}
 .fbm-button[disabled]{opacity:.55;cursor:default;pointer-events:none}
 .fbm-form-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.fbm-back{align-self:flex-start;margin-bottom:6px;padding:4px 10px;font-size:12px}
+.fbm-back{padding:4px 10px;font-size:12px}
 .fbm-details{border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-base)}
 .fbm-details>summary{list-style:none;cursor:pointer;padding:7px 10px;font-size:12.5px;color:var(--dsw-alias-label-primary);display:flex;align-items:center;justify-content:space-between;gap:8px}
 .fbm-details>summary::-webkit-details-marker{display:none}
@@ -1208,11 +1210,27 @@ window.__ModuleLoader__.load({
         h('style', { key: 'fbm-css' }, CSS),
         h('div', { className: 'fbm-page', key: 'page' }, [
           h('div', { className: 'fbm-head', key: 'head' }, [
-            goBack
-              ? h('button', { className: 'fbm-button fbm-back', type: 'button', onClick: goBack, key: 'back' }, `← ${t('action.back')}`)
+            h('div', { className: 'fbm-head-main', key: 'main' }, [
+              h('h2', { className: 'fbm-title' }, t('page.title')),
+              h('p', { className: 'fbm-subtitle' }, t('page.subtitle')),
+            ]),
+            editing !== null || goBack
+              ? h('div', { className: 'fbm-head-actions', key: 'actions' }, [
+                  editing !== null
+                    ? h('button', {
+                        className: 'fbm-button fbm-back',
+                        type: 'button',
+                        onClick: () => setEditing(null),
+                        key: 'back-list',
+                      }, `← ${t('action.back')}`)
+                    : h('button', {
+                        className: 'fbm-button fbm-back',
+                        type: 'button',
+                        onClick: goBack,
+                        key: 'back',
+                      }, `← ${t('action.back')}`),
+                ])
               : null,
-            h('h2', { className: 'fbm-title' }, t('page.title')),
-            h('p', { className: 'fbm-subtitle' }, t('page.subtitle')),
           ]),
           notice
             ? h('div', { className: `fbm-notice ${notice.ok ? 'fbm-notice-ok' : 'fbm-notice-error'}`, key: 'notice' }, notice.message)
